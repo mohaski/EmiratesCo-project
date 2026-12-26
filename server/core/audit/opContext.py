@@ -30,7 +30,7 @@ class OpContext:
     """
 
     __slots__ = ("op_id", "kind", "actor_id", "actor_name", "order_id", "row",
-                 "returned", "precut_items", "notes")
+                 "returned", "precut_items", "notes", "item_sources", "continued_items", "own_rest")
 
     def __init__(self, op_id: str, kind: str, actor_id=None, actor_name=None, order_id=None, row=None):
         self.op_id = op_id
@@ -43,6 +43,12 @@ class OpContext:
         # item_id -> True while every cut it made came from an exact already-cut piece
         self.precut_items: Dict[int, bool] = {}
         self.notes: List[str] = []
+        # An edit: new item_id -> the item it replaces, and every item that is replaced by one
+        # (the rest were removed outright, so their material is anyone's on this order).
+        self.item_sources: Dict[int, int] = {}
+        self.continued_items: set = set()
+        # piece_id -> item, for what is left of an own piece after a re-cut took some of it.
+        self.own_rest: Dict[int, int] = {}
 
     # ── what the reversal handed back ────────────────────────────────────────
     def add_returned(self, line_ref: Optional[str], piece, kind: str, label: str = "") -> None:
@@ -58,6 +64,41 @@ class OpContext:
     def returned_own_piece_ids(self) -> set:
         return {r["piece_id"] for entries in self.returned.values() for r in entries
                 if r["kind"] == "own"}
+
+    def own_pieces_for(self, item_id: Optional[int], any_item: bool = False) -> set:
+        """The already-cut pieces a re-cut of `item_id` should be cut from: the ones handed back
+        by the item it replaces, or by an item this edit removed - not another edited item's,
+        which that item needs itself (any_item=True: those too). Includes what is left of such a
+        piece once an earlier cut of this edit has taken some of it."""
+        mine = self.item_sources.get(item_id)
+
+        def allowed(from_item):
+            return any_item or from_item == mine or from_item not in self.continued_items
+
+        out = {pid for pid, from_item in self.own_rest.items() if allowed(from_item)}
+        for ref, entries in self.returned.items():
+            if allowed(_ref_item(ref)):
+                out |= {r["piece_id"] for r in entries if r["kind"] == "own"}
+        return out
+
+    def note_own_rest(self, taken_piece_id: Optional[int], rest_piece_id: Optional[int]) -> None:
+        """An own piece was cut again: what is left of it is still this order's piece in hand."""
+        if taken_piece_id is None or rest_piece_id is None:
+            return
+        from_item = self.own_rest.get(taken_piece_id)
+        if from_item is None:
+            from_item = next((_ref_item(ref) for ref, entries in self.returned.items()
+                              if any(r["piece_id"] == taken_piece_id and r["kind"] == "own" for r in entries)), None)
+        if from_item is not None:
+            self.own_rest[rest_piece_id] = from_item
+
+
+def _ref_item(line_ref: str) -> Optional[int]:
+    """The item of a "<item_id>:<line_idx>" line ref."""
+    try:
+        return int(str(line_ref).split(":", 1)[0])
+    except ValueError:
+        return None
 
 
 _current: ContextVar[Optional[OpContext]] = ContextVar("stock_operation", default=None)

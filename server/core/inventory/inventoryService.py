@@ -902,6 +902,10 @@ def _fulfill_one_cut_via_best_fit(
 ) -> dict:
     """
     Fulfil a single cut of required_length:
+      0. An edit re-cutting a line that was already cut: that line's own piece, when it is
+         long enough. It is the piece in the cutter's hand - order 984's 10ft Angle, shortened
+         to 5ft, was cut from a separate 9ft offcut instead, and the 4ft that "left" was never
+         on the rack.
       1. Find the shortest available offcut that is >= required_length.
       2. If found  → consume it, create a remainder offcut if significant.
       3. If not    → consume 1 whole from stock, create a remainder offcut.
@@ -927,8 +931,13 @@ def _fulfill_one_cut_via_best_fit(
     if pool_key is None:
         pool_key = compute_pool_key(db, variant)
 
-    if not allow_offcuts:
-        return _fulfill_from_own_or_new_bar(db, product, variant, required_length, full_length, item_id, pool_key)
+    own_piece, own_row = _own_returned_piece(db, product, item_id, pool_key, required_length)
+    if own_piece is None and not allow_offcuts:
+        # A new bar was asked for: before one is opened, any already-cut piece of this order.
+        own_piece, own_row = _own_returned_piece(db, product, item_id, pool_key, required_length, any_item=True)
+    if own_piece is not None or not allow_offcuts:
+        return _cut_from(db, product, variant, required_length, full_length, item_id, pool_key,
+                         own_row, preferred_piece=own_piece)
 
     stmt = (
         select(Offcut)
@@ -950,31 +959,31 @@ def _fulfill_one_cut_via_best_fit(
     return _cut_from(db, product, variant, required_length, full_length, item_id, pool_key, best_offcut)
 
 
-def _fulfill_from_own_or_new_bar(db, product, variant, required_length: float, full_length: float,
-                                 item_id: Optional[int], pool_key: str) -> dict:
-    """The smallest of the running edit's own returned pieces that holds the cut, else a
-    fresh bar (see _fulfill_one_cut_via_best_fit's allow_offcuts)."""
+def _own_returned_piece(db, product, item_id: Optional[int], pool_key: str, required_length: float,
+                        any_item: bool = False) -> tuple:
+    """(piece, pool row) of the shortest already-cut piece the running edit handed back that
+    holds this cut, or (None, None). See OpContext.own_pieces_for for whose pieces count."""
     op = current_op()
-    best_piece, best_row = None, None
-    for pid in (op.returned_own_piece_ids() if op is not None else ()):
-        piece = ledger.get_piece(db, pid)
-        if (piece is None or piece.state != ledger.STATE_AVAILABLE or not piece.offcut_row_id
-                or piece.pool_key != pool_key or (piece.length or 0) < required_length - 0.001):
-            continue
-        if best_piece is None or piece.length < best_piece.length:
-            row = db.exec(select(Offcut).where(Offcut.offcutId == piece.offcut_row_id,
-                                               Offcut.status == "available", Offcut.quantity > 0,
-                                               hold.visible_to_scope())
-                          .with_for_update()).first()
-            if row is not None:
-                best_piece, best_row = piece, row
-    return _cut_from(db, product, variant, required_length, full_length, item_id, pool_key,
-                     best_row, preferred_piece=best_piece)
+    if op is None or not op.returned:
+        return None, None
+    pieces = [ledger.get_piece(db, pid) for pid in op.own_pieces_for(item_id, any_item)]
+    fits = [p for p in pieces if p is not None and p.state == ledger.STATE_AVAILABLE and p.offcut_row_id
+            and p.geom_kind == ledger.GEOM_1D and p.product_id == product.productId
+            and p.pool_key == pool_key and (p.length or 0) >= required_length - 0.001]
+    for piece in sorted(fits, key=lambda p: (p.length, p.piece_id)):
+        row = db.exec(select(Offcut).where(Offcut.offcutId == piece.offcut_row_id,
+                                           Offcut.status == "available", Offcut.quantity > 0,
+                                           hold.visible_to_scope())
+                      .with_for_update()).first()
+        if row is not None:
+            return piece, row
+    return None, None
 
 
 def _cut_from(db, product, variant, required_length: float, full_length: float, item_id: Optional[int],
               pool_key: str, best_offcut: Optional[Offcut], preferred_piece=None) -> dict:
-    """Cut `required_length` from `best_offcut`, or from a fresh bar when it is None."""
+    """Cut `required_length` from `best_offcut` (the exact `preferred_piece` of it, if given), or
+    from a fresh bar when it is None."""
     # On an equal fit, prefer a piece this operation just returned (an edit re-cutting a
     # line): it is the material the cashier is looking at, and when it is the line's own
     # already-cut piece at exactly the new size, no cutting is needed at all.
@@ -1026,6 +1035,8 @@ def _cut_from(db, product, variant, required_length: float, full_length: float, 
         if remainder > 0.01:
             _upsert_offcut(db, product, variant, remainder, source_item_id=item_id, pool_key=pool_key,
                            status=remainder_status, parent_piece=src_piece, ledger_out=rem_ledger)
+            if op is not None and src_piece is not None:
+                op.note_own_rest(src_piece.piece_id, rem_ledger.get("piece_id"))
 
         result = {
             "source": "offcut",

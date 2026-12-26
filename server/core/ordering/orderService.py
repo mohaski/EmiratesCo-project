@@ -1440,6 +1440,10 @@ def apply_order_edit(
         # Every item is repriced, so a tariff change still lands. Only changed ones move stock.
         calculated_subtotal = Decimal("0.00")
         new_items_snapshot = []
+        op = current_op()
+        if op is not None:
+            # Whose already-cut pieces each new item is re-cut from (OpContext.own_pieces_for).
+            op.continued_items = {(r.details or {}).get("_sourceItemId") for _, r in unmatched_requests} - {None}
 
         for cart_index, item_req, kept_item in reused_items:
             # An untouched item keeps the price it was SOLD at. It used to be repriced from
@@ -1498,6 +1502,8 @@ def apply_order_edit(
             )
             db.add(new_item)
             db.flush()
+            if op is not None and source_item_id is not None:
+                op.item_sources[new_item.item_id] = source_item_id
             deduct_stock_for_order_item(db, new_item)
             _tidy_offcut_selection(new_item)
 
