@@ -53,7 +53,7 @@ export const mapItemForBackend = (item) => {
 
 // Keys a calculator adds for its own bookkeeping — they change when an item is merely
 // reopened, without the goods changing.
-const VOLATILE_DETAIL_KEYS = new Set(['cutAnswers', '_source', '_sourceItemId', '_heldItemId', 'isValid', 'checkingStock', 'stockError', 'missingAttributes']);
+const VOLATILE_DETAIL_KEYS = new Set(['cutAnswers', '_source', '_sourceItemId', '_heldItemId', 'isValid', 'checkingStock', 'stockError', 'missingAttributes', 'attributeError']);
 const stable = (value) => {
     if (Array.isArray(value)) return value.map(stable);
     if (value && typeof value === 'object') {

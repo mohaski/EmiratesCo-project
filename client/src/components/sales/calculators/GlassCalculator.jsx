@@ -6,6 +6,11 @@ import api from '../../../services/api';
 import { useCart } from '../../../context/CartContext';
 import { useEditCutAnswers } from '../../../hooks/useEditCutAnswers';
 import EditCutPanel from '../../orders/EditCutPanel';
+import { applyPick, fillPresets, isSet, missingPicks, onlyChoices, presetPicks, savedVariantPicks } from '../../../utils/attributePicks';
+
+// Thickness is always picked by hand - never pre-selected, even when switched on in Manage
+// Variants: glass cut from the wrong sheet can't be un-cut, and the loss is the whole sheet.
+const isAlwaysPicked = key => /thick/i.test(key);
 
 // Piece sizes in mm, rounded the way the backend's glass resolver rounds them — the fit
 // checks here must agree with it or they accept cuts it then rejects (or vice versa).
@@ -22,12 +27,6 @@ const inputStyle = {
     fontSize: '0.82rem', outline: 'none', width: '100%', boxSizing: 'border-box',
     fontFamily: 'var(--font-mono)', transition: 'border-color 0.2s',
 };
-
-// Attributes the cashier must pick by hand — never defaulted, never
-// auto-resolved. A sheet cut to the wrong thickness can't be un-cut, and the
-// loss is the whole sheet, so inheriting whichever variant happened to sort
-// first is not an acceptable default. Every other attribute still defaults.
-const isRequiredKey = key => /thick/i.test(key);
 
 const GlassCalculator = memo(({ product, initialDetails, onUpdate, cartIndex = null }) => {
     // Set while editing a saved order: the stock check then gives that order's own material
@@ -79,15 +78,18 @@ const GlassCalculator = memo(({ product, initialDetails, onUpdate, cartIndex = n
     // (cutPieces[k].sourcePref) or the half sheet. No control here yet; carried so reopening
     // the item doesn't read as a change.
     const halfSourcePref = initialDetails?.halfSourcePref || null;
+    // Every attribute is picked by hand (utils/attributePicks) unless the CEO switched it to
+    // pre-select - never Thickness. A reopened item comes back as it was sold.
+    const presets = useMemo(
+        () => presetPicks(product.defaultAttributes, Object.keys(extraAttributes), isAlwaysPicked),
+        [product.defaultAttributes, extraAttributes]);
     const [extraSelections, setExtraSelections] = useState(() => {
-        if (initialDetails?.extras) return initialDetails.extras;
-        const defaults = {};
-        Object.keys(extraAttributes).forEach(key => {
-            if (isRequiredKey(key)) return; // left unset on purpose — must be chosen
-            const def = product.defaultAttributes?.[key];
-            defaults[key] = (def && extraAttributes[key]?.includes(def)) ? def : extraAttributes[key]?.[0];
-        });
-        return defaults;
+        const keys = Object.keys(extraAttributes);
+        const sold = savedVariantPicks(product.variants, initialDetails?.variantId);
+        const base = initialDetails?.extras ? initialDetails.extras
+            : sold ? Object.fromEntries(keys.filter(k => sold[k] !== undefined).map(k => [k, sold[k]]))
+                : onlyChoices(product.variants, keys);
+        return fillPresets(product.variants, keys, base, presets);
     });
     const [cutL, setCutL] = useState('');
     const [cutW, setCutW] = useState('');
@@ -131,27 +133,25 @@ const GlassCalculator = memo(({ product, initialDetails, onUpdate, cartIndex = n
             Object.keys(extraAttributes).forEach(key => {
                 const validOptions = optionsForKey[key] || [];
                 if (next[key] && validOptions.includes(next[key])) return;
-                if (isRequiredKey(key)) {
-                    // Don't substitute a replacement when another selection
-                    // invalidates this one — clear it so the gate re-arms and
-                    // the thickness gets re-confirmed rather than swapped
-                    // underneath the cashier.
-                    if (next[key] !== undefined) { delete next[key]; changed = true; }
-                    return;
-                }
-                const def = product.defaultAttributes?.[key];
-                next[key] = (def && validOptions.includes(def)) ? def : validOptions[0];
-                changed = true;
+                // Don't substitute a replacement when another selection invalidates
+                // this one — clear it so the gate re-arms and it gets re-chosen
+                // rather than swapped underneath the cashier.
+                if (next[key] !== undefined) { delete next[key]; changed = true; }
             });
-            return changed ? next : prev;
+            // A switched-on attribute left blank takes its preset once that is possible again.
+            return fillPresets(product.variants, Object.keys(extraAttributes), changed ? next : prev, presets);
         });
-    }, [optionsForKey, extraAttributes, product.defaultAttributes]);
+    }, [optionsForKey, extraAttributes, product.variants, presets]);
+
+    const pickChip = (key, opt) => setExtraSelections(prev => {
+        // Clicking the chosen value again un-picks it; a switched-on attribute then goes back to
+        // its preset where that fits (so clicking the preset itself changes nothing).
+        return fillPresets(product.variants, Object.keys(extraAttributes), applyPick(product.variants, prev, key, opt), presets);
+    });
 
     const missingRequired = useMemo(
-        () => Object.keys(extraAttributes)
-            .filter(isRequiredKey)
-            .filter(key => extraSelections[key] === undefined || extraSelections[key] === ''),
-        [extraAttributes, extraSelections]
+        () => missingPicks(product.variants, Object.keys(extraAttributes), extraSelections),
+        [product.variants, extraAttributes, extraSelections]
     );
 
     const pricing = useMemo(() => {
@@ -394,7 +394,7 @@ const GlassCalculator = memo(({ product, initialDetails, onUpdate, cartIndex = n
                         <div key={key} style={{ marginBottom: '0.625rem' }}>
                             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.375rem' }}>
                                 <span style={isMissing ? { ...labelStyle, color: '#fb923c' } : labelStyle}>
-                                    {key}{isRequiredKey(key) ? ' *' : ''}
+                                    {key}{isSet(presets[key]) ? '' : ' *'}
                                 </span>
                                 {isMissing
                                     ? <span style={{ fontSize: '0.62rem', fontWeight: 800, color: '#fb923c', letterSpacing: '0.08em' }}>REQUIRED</span>
@@ -402,7 +402,7 @@ const GlassCalculator = memo(({ product, initialDetails, onUpdate, cartIndex = n
                             </div>
                             <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.375rem' }}>
                                 {(optionsForKey[key] || []).map(opt => (
-                                    <button key={opt} onClick={() => setExtraSelections(prev => ({ ...prev, [key]: opt }))} style={chipBtn(extraSelections[key] === opt, isMissing ? '#fb923c' : '#06b6d4')}>{opt}</button>
+                                    <button key={opt} onClick={() => pickChip(key, opt)} style={chipBtn(extraSelections[key] === opt, isMissing ? '#fb923c' : '#06b6d4')}>{opt}</button>
                                 ))}
                             </div>
                         </div>
@@ -410,7 +410,7 @@ const GlassCalculator = memo(({ product, initialDetails, onUpdate, cartIndex = n
                     })}
                     {missingRequired.length > 0 && (
                         <p style={{ fontSize: '0.68rem', color: '#fb923c', fontWeight: 700, margin: '0.25rem 0 0' }}>
-                            Select {missingRequired.join(' and ')} before adding — a sheet cut to the wrong thickness can't be undone.
+                            Select {missingRequired.join(' and ')} before adding — glass cut from the wrong sheet can't be undone.
                         </p>
                     )}
                 </div>

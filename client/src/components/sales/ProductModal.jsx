@@ -21,9 +21,11 @@ export default function ProductModal({ product, isOpen, onClose, onAddToOrder, c
             : newDetails);
     }, [sourceItemId, sourceSnapshot]);
 
-    // Attributes the calculator refuses to default (glass thickness) and the
-    // cashier hasn't picked yet.
+    // Attributes the cashier hasn't picked yet (utils/attributePicks; a profile's Color and
+    // Length start pre-set, see ProfileCalculator).
     const missingAttributes = details?.missingAttributes || [];
+    // Everything picked, but no item has those choices together.
+    const attributeError = details?.attributeError || null;
     // A line with no price set (glass): never sold or quoted for nothing.
     const priceError = details?.priceError || null;
     const [saving, setSaving] = useState(false);
@@ -31,10 +33,9 @@ export default function ProductModal({ product, isOpen, onClose, onAddToOrder, c
     const handleAdd = () => {
         const isStockValid = details?.isValid !== false;
         if (source === 'sales' && !isStockValid) return;
-        // Unlike the stock check, an unpicked required attribute (thickness)
-        // blocks invoices too: the wrong thickness on a quote becomes the wrong
-        // sheet on the cutting table.
-        if (missingAttributes.length > 0 || priceError) return;
+        // Unlike the stock check, an unpicked attribute blocks invoices too: the
+        // wrong thickness or colour on a quote becomes the wrong goods later.
+        if (missingAttributes.length > 0 || attributeError || priceError) return;
         if (total <= 0 || saving) return;
         const result = onAddToOrder({ id: product.id, name: product.name, category: product.category, totalPrice: total, details });
         // In a sale window the add is a save on the server, and can be refused (the stock went
@@ -54,10 +55,13 @@ export default function ProductModal({ product, isOpen, onClose, onAddToOrder, c
     const isGlass = isGlassCategory(product.category);
     const isAccessory = isAccessoryCategory(product.category);
     const isDynamic = !!product.variants;
-    const canProceed = !saving && total > 0 && missingAttributes.length === 0 && !priceError && (source !== 'sales' || details?.isValid !== false);
+    const canProceed = !saving && total > 0 && missingAttributes.length === 0 && !attributeError && !priceError && (source !== 'sales' || details?.isValid !== false);
 
     const categoryColor = isProfile ? '#a855f7' : isGlass ? '#06b6d4' : isAccessory ? '#22c55e' : '#3b82f6';
-    const matchedColorHex = isProfile ? getProfileColorHex(color) : null;
+    // A profile's colour starts on the sales page's colour (`color`) and can be changed for
+    // this item in its calculator - show the item's own colour.
+    const shownColor = isProfile ? (details ? details.color : color) : null;
+    const matchedColorHex = isProfile ? getProfileColorHex(shownColor) : null;
 
     return (
         <div style={{ position: 'absolute', inset: 0, zIndex: 50, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '1rem' }}>
@@ -101,10 +105,10 @@ export default function ProductModal({ product, isOpen, onClose, onAddToOrder, c
                             }}>
                                 {product.category.toUpperCase().replace('-', ' ')}
                             </span>
-                            {isProfile && color && (
+                            {isProfile && shownColor && (
                                 <span style={{ fontSize: '0.62rem', fontWeight: 700, background: 'rgba(255,255,255,0.12)', border: '1px solid rgba(255,255,255,0.2)', borderRadius: '4px', padding: '2px 8px', color: '#e2e8f0', display: 'flex', alignItems: 'center', gap: '4px' }}>
                                     <span style={{ width: '8px', height: '8px', borderRadius: '50%', background: matchedColorHex || '#FFD700', display: 'inline-block' }} />
-                                    {color}
+                                    {shownColor}
                                 </span>
                             )}
                         </div>
@@ -140,9 +144,9 @@ export default function ProductModal({ product, isOpen, onClose, onAddToOrder, c
                         <span style={{ fontSize: '0.7rem', fontWeight: 700, color: '#fb923c' }}>
                             Select {missingAttributes.join(' & ')} first
                         </span>
-                    ) : priceError && (
+                    ) : (attributeError || priceError) && (
                         <span style={{ fontSize: '0.7rem', fontWeight: 700, color: '#f87171', maxWidth: '320px' }}>
-                            {priceError}
+                            {attributeError || priceError}
                         </span>
                     )}
                     <button onClick={handleAdd} disabled={!canProceed} style={{

@@ -1,7 +1,7 @@
 import { useState, useEffect, useMemo } from 'react';
 import { useProducts } from '../../context/ProductContext';
 import { useAttributes } from '../../context/AttributeContext';
-import { isProfileCategory } from '../../utils/colors';
+import { isProfileCategory, isGlassCategory } from '../../utils/colors';
 import ConfirmationModal from '../common/ConfirmationModal';
 import { extractErrorMessage } from '../../utils/toast';
 import { poolSiblings } from '../../utils/poolKey';
@@ -15,6 +15,8 @@ export default function ManageVariantsModal({ isOpen, onClose, product }) {
     const [popularRangeDraft, setPopularRangeDraft] = useState({ min_w: '', max_w: '', min_h: '', max_h: '' });
     const [saving, setSaving] = useState(false);
     const [savingDefault, setSavingDefault] = useState(null); // attribute key currently being saved, or null
+    // Attributes switched on here whose value hasn't been chosen yet - nothing is saved until it is.
+    const [presetPending, setPresetPending] = useState({});
 
     // --- Add Attribute panel: lets the CEO introduce a new attribute class onto an
     // already-existing product, then say where each current variant sits on it —
@@ -91,15 +93,18 @@ export default function ManageVariantsModal({ isOpen, onClose, product }) {
         || product.unitStockMode === 'open_container'
         || variants.some(v => (v.unitQuantity || 0) > 1);
     const getVariantId = v => v.name || Object.values(v.attributes).join(' - ');
-    // Only attributes with more than one actual value are worth a default picker —
-    // a single-value attribute has nothing to choose between. "Color" is excluded for
-    // profile products because ProfileCalculator sources its color from the sales
-    // page's own color swatch selector, not a per-product default (see there).
+    // Each attribute with more than one value can be switched to "Pre-select in Sales" with a
+    // chosen value; switched off, the cashier must pick it (utils/attributePicks). Not offered:
+    // a profile's Color (it starts on the sales page's colour) and glass Thickness (always
+    // picked by hand - a sheet cut from the wrong thickness can't be undone).
     const defaultableAttributeKeys = Object.keys(product.attributes || {}).filter(k => {
         if ((product.attributes[k] || []).length <= 1) return false;
         if (k === 'Color' && isProfileCategory(product.category)) return false;
+        if (/thick/i.test(k) && isGlassCategory(product.category)) return false;
         return true;
     });
+    const storedDefaults = product.defaultAttributes && typeof product.defaultAttributes === 'object'
+        && !Array.isArray(product.defaultAttributes) ? product.defaultAttributes : {};
 
     const priceFields = [
         // "Full" here means one whole sale unit — a bar, a sheet, or one sealed
@@ -180,18 +185,21 @@ export default function ManageVariantsModal({ isOpen, onClose, product }) {
         finally { setSaving(false); }
     };
 
-    // Which value the sales modal should auto-select for a given attribute (e.g.
-    // "Color" -> "White") when a customer opens this product — see DynamicCalculator/
-    // ProfileCalculator/GlassCalculator/AccessoryCalculator, which all fall back to
-    // the first aggregated value when no default (or an unset one) is chosen here.
+    // The value Sales pre-selects for an attribute (empty: switched off, the cashier picks it).
     const handleSetDefaultAttribute = async (key, value) => {
         setSavingDefault(key);
         try {
-            const nextDefaults = { ...(product.defaultAttributes || {}) };
+            // Some products hold a malformed default (a list, e.g. [null]): start from nothing.
+            const nextDefaults = { ...storedDefaults };
             if (value) nextDefaults[key] = value; else delete nextDefaults[key];
             await updateProduct({ ...product, defaultAttributes: nextDefaults });
-        } catch { alert('Failed to set default value'); }
+            setPresetPending(p => { const n = { ...p }; delete n[key]; return n; });
+        } catch { alert('Failed to save the pre-select setting'); }
         finally { setSavingDefault(null); }
+    };
+    const togglePreset = (key) => {
+        if (storedDefaults[key]) return handleSetDefaultAttribute(key, ''); // switch off
+        setPresetPending(p => ({ ...p, [key]: !p[key] }));                  // on: now choose the value
     };
 
     const confirmDeletion = async () => {
@@ -507,26 +515,43 @@ export default function ManageVariantsModal({ isOpen, onClose, product }) {
                     <div style={{ flex: 1, overflowY: 'auto', padding: '1.5rem 2rem' }} className="custom-scrollbar modal-body-pad">
                         {defaultableAttributeKeys.length > 0 && (
                             <div style={{ padding: '1.125rem 1.25rem', borderRadius: '1rem', background: 'rgba(59,130,246,0.05)', border: '1px solid rgba(59,130,246,0.18)', marginBottom: '1.25rem' }}>
-                                <p style={{ fontSize: '0.68rem', fontWeight: 800, color: '#60a5fa', margin: '0 0 0.25rem', textTransform: 'uppercase', letterSpacing: '0.06em' }}>Default Values</p>
-                                <p style={{ fontSize: '0.72rem', color: '#64748b', margin: '0 0 0.875rem' }}>Auto-selected when a customer opens this product in Sales.</p>
+                                <p style={{ fontSize: '0.68rem', fontWeight: 800, color: '#60a5fa', margin: '0 0 0.25rem', textTransform: 'uppercase', letterSpacing: '0.06em' }}>Pre-select in Sales</p>
+                                <p style={{ fontSize: '0.72rem', color: '#64748b', margin: '0 0 0.875rem' }}>
+                                    Off: the cashier must pick it. On: Sales opens on the value chosen here, and the cashier can still change it.
+                                </p>
                                 <div style={{ display: 'flex', flexDirection: 'column', gap: '0.625rem' }}>
-                                    {defaultableAttributeKeys.map(key => (
+                                    {defaultableAttributeKeys.map(key => {
+                                        const stored = storedDefaults[key] || '';
+                                        const on = !!stored || !!presetPending[key];
+                                        const busy = savingDefault === key;
+                                        const values = product.attributes[key] || [];
+                                        return (
                                         <div key={key} style={{ display: 'flex', alignItems: 'center', gap: '0.875rem' }}>
                                             <span style={{ flex: 1, fontSize: '0.82rem', fontWeight: 600, color: '#cbd5e1' }}>{key}</span>
-                                            <select
-                                                value={product.defaultAttributes?.[key] || ''}
-                                                disabled={savingDefault === key}
-                                                onChange={e => handleSetDefaultAttribute(key, e.target.value)}
+                                            <button type="button" role="switch" aria-checked={on} aria-label={`Pre-select ${key} in Sales`}
+                                                disabled={busy} onClick={() => togglePreset(key)}
                                                 style={{
-                                                    width: '200px', background: 'rgba(255,255,255,0.05)', border: '1px solid rgba(255,255,255,0.1)',
-                                                    borderRadius: '0.625rem', padding: '0.5rem 0.75rem', color: '#f1f5f9', fontSize: '0.8rem', outline: 'none', cursor: 'pointer',
-                                                    opacity: savingDefault === key ? 0.6 : 1,
+                                                    width: '40px', height: '22px', borderRadius: '100px', border: 'none', cursor: busy ? 'default' : 'pointer', position: 'relative', flexShrink: 0,
+                                                    background: on ? 'linear-gradient(135deg, #3b82f6, #06b6d4)' : 'rgba(255,255,255,0.1)', transition: 'background 0.2s', opacity: busy ? 0.6 : 1,
                                                 }}>
-                                                <option value="">— No default (use first) —</option>
-                                                {(product.attributes[key] || []).map(v => <option key={v} value={v}>{v}</option>)}
+                                                <span style={{ position: 'absolute', top: '3px', left: on ? '21px' : '3px', width: '16px', height: '16px', borderRadius: '50%', background: '#fff', transition: 'left 0.2s', display: 'block' }} />
+                                            </button>
+                                            <select
+                                                aria-label={`${key} pre-selected value`}
+                                                value={stored}
+                                                disabled={!on || busy}
+                                                onChange={e => e.target.value && handleSetDefaultAttribute(key, e.target.value)}
+                                                style={{
+                                                    width: '200px', background: 'rgba(255,255,255,0.05)', border: `1px solid ${on && !stored ? 'rgba(251,146,60,0.5)' : 'rgba(255,255,255,0.1)'}`,
+                                                    borderRadius: '0.625rem', padding: '0.5rem 0.75rem', color: '#f1f5f9', fontSize: '0.8rem', outline: 'none', cursor: on ? 'pointer' : 'default',
+                                                    opacity: !on || busy ? 0.5 : 1,
+                                                }}>
+                                                <option value="">{on ? 'Choose a value…' : 'Cashier picks'}</option>
+                                                {(stored && !values.includes(stored) ? [stored, ...values] : values).map(v => <option key={v} value={v}>{v}</option>)}
                                             </select>
                                         </div>
-                                    ))}
+                                        );
+                                    })}
                                 </div>
                             </div>
                         )}
