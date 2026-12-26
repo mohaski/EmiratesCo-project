@@ -463,7 +463,7 @@ def d_glass():
     by_size = {(p["width"], p["height"]): p for p in pieces}
     pick = lambda size, src: {"line_idx": by_size[size]["line_idx"], "cut_idx": by_size[size]["cut_idx"], "source": src}
     ok, detail = refused(lambda: w.correct_2d(o, i, owner, 0, source_unused=True, assignments=[
-        pick((600.0, 600.0), str(small)), pick((400.0, 400.0), "new")]), "Offcut #")
+        pick((600.0, 600.0), str(small)), pick((400.0, 400.0), "new")]), "Piece #")
     w.db.rollback()
     check("a piece given an offcut too small for it is refused", ok, True)
     w.correct_2d(o, i, owner, 0, source_unused=True, assignments=[

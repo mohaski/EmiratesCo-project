@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import api from '../../services/api';
-import { fmtMm, REVIEW_THEME } from '../../utils/cuttingInstructionFormat';
+import { fmtMm, sourceName, REVIEW_THEME } from '../../utils/cuttingInstructionFormat';
 import CuttingInstructions from './CuttingInstructions';
 import { UnusedToggle, FatePicker, PieceSourcePicker } from './SourceCorrectionFields';
 import useCorrectionPreview from '../../hooks/useCorrectionPreview';
@@ -44,10 +44,10 @@ export default function CorrectOffcutModal({ event, orderId, target, onConfirm, 
     const cuts = event.cuts || [];
     const [failedIndices, setFailedIndices] = useState(() => new Set());
     const [unused, setUnused] = useState(false);
-    const [fate, setFate] = useState('available');
+    const [fate, setFate] = useState(null);       // chosen by the manager, never assumed
     const [parts, setParts] = useState([]);       // usable parts of a damaged source
     const [assign, setAssign] = useState({});     // "line:cut" -> source token, per piece
-    const sourceName = event.source === 'offcut' ? `Offcut #${event.offcut_id}` : 'the sheet';
+    const recordedSource = event.source === 'offcut' ? sourceName(event) : 'the sheet';
 
     const toggleFailed = (idx) => setFailedIndices(prev => {
         const next = new Set(prev);
@@ -66,11 +66,11 @@ export default function CorrectOffcutModal({ event, orderId, target, onConfirm, 
         }),
         assignments: assignmentsPayload(assign),
         source_unused: unused,
-        source_fate: fate,
+        source_fate: fate || 'available',  // only read when source_unused, which needs a choice
         remeasure: unused ? remeasurePayload(fate, parts, true) : null,
     };
     const replacing = unused || failedIndices.size > 0;
-    const fateOk = !unused || remeasureValid(fate, parts, true);
+    const fateOk = !unused || (!!fate && remeasureValid(fate, parts, true));
     const preview = useCorrectionPreview(p => api.orderService.previewOffcutCorrection(orderId, p),
         payload, replacing && fateOk);
 
@@ -110,7 +110,7 @@ export default function CorrectOffcutModal({ event, orderId, target, onConfirm, 
                         <div>
                             <h3 style={{ fontSize: '1rem', fontWeight: 800, color: '#f1f5f9', margin: '0 0 3px' }}>Correct Cutting Outcome</h3>
                             <p style={{ fontSize: '0.75rem', color: '#64748b', margin: 0 }}>
-                                From {event.source === 'offcut' ? `Offcut #${event.offcut_id}` : 'a new sheet'}{' '}
+                                From {event.source === 'offcut' ? sourceName(event) : 'a new sheet'}{' '}
                                 ({fmtMm(event.offcut_width)} x {fmtMm(event.offcut_height)}) — enter what actually happened
                             </p>
                         </div>
@@ -127,14 +127,14 @@ export default function CorrectOffcutModal({ event, orderId, target, onConfirm, 
                         {cuts.length > 0 && (
                             <div style={{ marginBottom: '1.25rem' }}>
                                 <UnusedToggle checked={unused} onChange={setUnused}
-                                    sourceLabel={event.source === 'offcut' ? `Offcut #${event.offcut_id}` : 'The new sheet'} />
+                                    sourceLabel={event.source === 'offcut' ? sourceName(event) : 'The new sheet'} />
                                 {unused && (
                                     <>
                                         <p style={{ fontSize: '0.72rem', color: '#94a3b8', margin: '0.625rem 0 0' }}>
                                             {cuts.length} piece{cuts.length === 1 ? '' : 's'} to re-supply: {cuts.map(c => `${fmtMm(c.width)} x ${fmtMm(c.height)}`).join(', ')}
                                         </p>
                                         <FatePicker fate={fate} setFate={setFate} parts={parts} setParts={setParts}
-                                            wholeUnit={event.source === 'sheet'} is2d sourceLabel={sourceName} />
+                                            wholeUnit={event.source === 'sheet'} is2d sourceLabel={recordedSource} />
                                     </>
                                 )}
                             </div>
@@ -221,7 +221,7 @@ export default function CorrectOffcutModal({ event, orderId, target, onConfirm, 
                             </>
                         )}
 
-                        {replacing && (
+                        {replacing && (!unused || fate) && (
                             <div style={{ marginTop: '0.25rem' }}>
                                 <PieceSourcePicker options={preview.data?.candidates} assign={assign} setAssign={setAssign} />
                                 <div style={{ marginTop: '0.75rem' }}>
@@ -238,7 +238,7 @@ export default function CorrectOffcutModal({ event, orderId, target, onConfirm, 
                                             <div style={{ fontSize: '0.68rem', fontWeight: 700, color: '#fbbf24', letterSpacing: '0.06em', textTransform: 'uppercase', marginBottom: '0.375rem' }}>
                                                 Preview — not yet saved
                                             </div>
-                                            <CuttingInstructions sources={preview.data.events} theme={REVIEW_THEME} />
+                                            <CuttingInstructions sources={preview.data.events} theme={REVIEW_THEME} draft />
                                         </div>
                                     )}
                                 </div>

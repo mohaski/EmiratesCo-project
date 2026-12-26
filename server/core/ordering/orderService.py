@@ -1232,18 +1232,22 @@ def update_order(
     order_data: model.OrderEditRequest,
     db: Session,
     current_user,
+    require_answers: bool = False,
 ) -> model.OrderCreateResponse:
     """The edit endpoint: one edit is one operation (core/audit/opContext) and one transaction.
 
     The work itself is apply_order_edit, which never commits — so the undo tool can re-run an
     edit, with corrected cut answers, inside the same transaction as the undo it follows.
     The request is stored on the operation for exactly that reason.
+
+    require_answers (the HTTP endpoint): every cut this edit disturbs needs an answer from the
+    person editing - none is taken from its default. A screen that couldn't ask gets the 422.
     """
     require_role(["manager", "ceo", "admin"], current_user)
     try:
         with operation(db, OP_EDIT, actor=current_user, order_id=order_id,
                        request=order_data.model_dump(mode="json") if order_data is not None else None):
-            apply_order_edit(order_id, order_data, db, current_user)
+            apply_order_edit(order_id, order_data, db, current_user, require_answers=require_answers)
         db.commit()
     except HTTPException:
         db.rollback()
@@ -1263,6 +1267,7 @@ def apply_order_edit(
     db: Session,
     current_user,
     money_check: bool = True,
+    require_answers: bool = False,
 ) -> dict:
     """
     Edit an existing order in-place (no commit — see update_order):
@@ -1353,7 +1358,8 @@ def apply_order_edit(
         # Phase 4: refuse a confirmation built against a plan the chain has since moved
         # past, rather than applying a verdict that is no longer true.
         reversalPlan.assert_plan_fresh(db, reversal_plan, order_data.planToken)
-        cut_decisions = reversalPlan.validate_decisions(reversal_plan, order_data.cutConfirmations)
+        cut_decisions = reversalPlan.validate_decisions(reversal_plan, order_data.cutConfirmations,
+                                                        require_all=require_answers)
     except reversalPlan.PlanStaleError as e:
         raise HTTPException(status_code=409, detail={"message": str(e), "plan": e.fresh_plan})
     except ValueError as e:
@@ -1814,6 +1820,9 @@ def _apply_glass_correction(db, item, details, line_items, line_idx, event_idx, 
         )
         if result["fate"] == cc.FATE_AVOID:
             _mirror_source_pref(details, line_items, result["voided_lines"])
+        if result["fate"] == cc.FATE_AVAILABLE and result["all_chosen"]:
+            # "The cutter just used another piece", and the manager named it: it has been cut.
+            cc.mark_cut_made(result["replacement_events"])
     else:
         event = line_items[line_idx]["offcut_sources"][event_idx]
         group_id = event.get("group_id")
@@ -1836,6 +1845,8 @@ def _apply_glass_correction(db, item, details, line_items, line_idx, event_idx, 
         for origin_idx, rep_events in result["replacement_events_by_line"].items():
             target_idx = origin_idx if isinstance(origin_idx, int) and 0 <= origin_idx < len(line_items) else line_idx
             line_items[target_idx].setdefault("offcut_sources", []).extend(rep_events)
+        # Its leftovers were checked and/or a cut from it went wrong: this sheet has been cut.
+        cc.mark_cut_made([event, *sibling_events.values()])
 
     item.details = {**details, "lineItems": line_items}
     flag_modified(item, "details")
@@ -2027,6 +2038,9 @@ def _apply_profile_correction(db, item, details, line_items, line_idx, event_idx
             details.pop("offcutSelection", None)  # the calculator's copy of the spent pick
         if result["fate"] == cc.FATE_AVOID:
             _mirror_source_pref(details, line_items, [line_idx])
+        if result["fate"] == cc.FATE_AVAILABLE and result["all_chosen"] and not opts.get("new_bar_leftover"):
+            # "The cutter just used another piece", and the manager named it: it has been cut.
+            cc.mark_cut_made([result["replacement_event"]])
     else:
         offcut_sources = line["offcut_sources"]
         result = correct_profile_offcut_event(
@@ -2035,6 +2049,11 @@ def _apply_profile_correction(db, item, details, line_items, line_idx, event_idx
         )
         if result["replacement_event"]:
             offcut_sources.append(result["replacement_event"])
+        if not replace_source:
+            cc.mark_cut_made([offcut_sources[event_idx]])  # what this cut left was checked
+    if opts.get("new_bar_leftover") and result["replacement_event"]:
+        cc.apply_new_bar_leftover(db, product, variant, result["replacement_event"], opts["new_bar_leftover"],
+                                  item_id=item.item_id)
 
     item.details = {**details, "lineItems": line_items}
     flag_modified(item, "details")
@@ -2082,6 +2101,7 @@ def correct_profile_offcut_for_order_item(
                 "item_id": item_id, "line_idx": line_idx, "event_idx": event_idx, "event": result["after"],
                 "replacement_event": result["replacement_event"],
                 "source_unused": bool(opts.get("source_unused")), "source_fate": result.get("fate"),
+                "new_bar_leftover": opts.get("new_bar_leftover"),
             },
             notes=notes,
         )

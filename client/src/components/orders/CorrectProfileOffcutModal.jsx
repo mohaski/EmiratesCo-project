@@ -1,9 +1,9 @@
 import { useState } from 'react';
 import api from '../../services/api';
-import { fmtLen } from '../../utils/cuttingInstructionFormat';
-import { UnusedToggle, FatePicker, SourceSelect } from './SourceCorrectionFields';
+import { fmtLen, sourceName } from '../../utils/cuttingInstructionFormat';
+import { UnusedToggle, FatePicker, SourceSelect, NewBarLeftover } from './SourceCorrectionFields';
 import useCorrectionPreview from '../../hooks/useCorrectionPreview';
-import { choiceFields, remeasureValid, remeasurePayload } from '../../utils/sourceCorrection';
+import { choiceFields, newBarLeftoverPayload, plannedNewBarLeftover, remeasureValid, remeasurePayload } from '../../utils/sourceCorrection';
 import { extractErrorMessage } from '../../utils/toast';
 
 // Manager-only correction for one 1D (bar/profile) offcut_sources entry — the
@@ -18,6 +18,9 @@ import { extractErrorMessage } from '../../utils/toast';
 //   3. The source was never used at all — replaces both of the above: its leftover is
 //      removed, a new bar goes back to STOCK (an offcut back to the pool, or as the
 //      manager says), and the cut is re-supplied (server: core/inventory/cutCorrection.py).
+// When the replacement is a new bar that leaves something, the manager says what is really on
+// the rack (NewBarLeftover) before it is booked: booked from arithmetic, one in six was never
+// found.
 // The replacement list comes from the server's dry run (previewProfileOffcutCorrection):
 // only offcuts long enough for the cut, plus a new bar.
 //
@@ -30,17 +33,19 @@ export default function CorrectProfileOffcutModal({ event, orderId, target, onCo
     const [remainder, setRemainder] = useState(String(event.remainder_created || 0));
     const [replaceSource, setReplaceSource] = useState(false);
     const [unused, setUnused] = useState(false);
-    const [fate, setFate] = useState('available');
+    const [fate, setFate] = useState(null);       // chosen by the manager, never assumed
     const [parts, setParts] = useState([]);       // usable parts of a damaged source
     const [choice, setChoice] = useState('auto');
+    // What the new bar really left, and the planned length that answer is about.
+    const [leftover, setLeftover] = useState({ planned: null, state: null, length: '' });
     const [notes, setNotes] = useState('');
     const [loading, setLoading] = useState(false);
     const [error, setError] = useState('');
 
     const fromOffcut = event.source === 'offcut';
-    const sourceName = fromOffcut ? `Offcut #${event.offcut_id}` : 'the bar';
+    const recordedSource = fromOffcut ? sourceName(event) : 'the bar';
     const remainderValid = remainder !== '' && parseFloat(remainder) >= 0;
-    const fateOk = !unused || remeasureValid(fate, parts, false);
+    const fateOk = !unused || (!!fate && remeasureValid(fate, parts, false));
     const replacing = unused || replaceSource;
 
     const payload = {
@@ -49,14 +54,21 @@ export default function CorrectProfileOffcutModal({ event, orderId, target, onCo
         replace_source: !unused && replaceSource,
         ...choiceFields(choice),
         source_unused: unused,
-        source_fate: fate,
+        source_fate: fate || 'available',  // only read when source_unused, which needs a choice
         remeasure: unused ? remeasurePayload(fate, parts, false) : null,
     };
     const preview = useCorrectionPreview(p => api.orderService.previewProfileOffcutCorrection(orderId, p),
         payload, replacing && fateOk && (unused || remainderValid));
 
+    const rep = replacing ? preview.data?.event : null;
+    const planned = plannedNewBarLeftover(rep);
+    // An answer about another replacement (the choice above changed since) doesn't count.
+    const answer = leftover.planned === planned ? leftover : { planned, state: null, length: '' };
+    const newBarLeftover = planned ? newBarLeftoverPayload(answer) : null;
+
     const canSubmit = !loading && fateOk && (unused || remainderValid)
-        && (!replacing || (!preview.loading && !!preview.data && !preview.error));
+        && (!replacing || (!preview.loading && !!preview.data && !preview.error))
+        && (!planned || !!newBarLeftover);
 
     const handleSubmit = async (e) => {
         e.preventDefault();
@@ -64,7 +76,7 @@ export default function CorrectProfileOffcutModal({ event, orderId, target, onCo
         setLoading(true);
         setError('');
         try {
-            await onConfirm({ ...payload, notes });
+            await onConfirm({ ...payload, new_bar_leftover: newBarLeftover, notes });
             onClose();
         } catch (err) {
             setError(extractErrorMessage(err, 'Failed to correct offcut. Please try again.'));
@@ -72,8 +84,6 @@ export default function CorrectProfileOffcutModal({ event, orderId, target, onCo
             setLoading(false);
         }
     };
-
-    const rep = preview.data?.event;
 
     return (
         <div style={{
@@ -93,7 +103,7 @@ export default function CorrectProfileOffcutModal({ event, orderId, target, onCo
                         <div>
                             <h3 style={{ fontSize: '1rem', fontWeight: 800, color: '#f1f5f9', margin: '0 0 3px' }}>Correct Cutting Outcome</h3>
                             <p style={{ fontSize: '0.75rem', color: '#64748b', margin: 0 }}>
-                                Cut {fmtLen(event.length_used)} from {fromOffcut ? `Offcut #${event.offcut_id} (${fmtLen(event.offcut_length)} available)` : 'a new bar'} — enter what actually happened
+                                Cut {fmtLen(event.length_used)} from {fromOffcut ? `${sourceName(event)} (${fmtLen(event.offcut_length)} available)` : 'a new bar'} — enter what actually happened
                             </p>
                         </div>
                         <button onClick={onClose} style={{
@@ -109,10 +119,10 @@ export default function CorrectProfileOffcutModal({ event, orderId, target, onCo
                         {!event.superseded && (
                             <div style={{ marginBottom: '1.25rem' }}>
                                 <UnusedToggle checked={unused} onChange={setUnused}
-                                    sourceLabel={fromOffcut ? `Offcut #${event.offcut_id}` : 'The new bar'} />
+                                    sourceLabel={fromOffcut ? sourceName(event) : 'The new bar'} />
                                 {unused && (
                                     <FatePicker fate={fate} setFate={setFate} parts={parts} setParts={setParts}
-                                        wholeUnit={!fromOffcut} is2d={false} sourceLabel={sourceName} />
+                                        wholeUnit={!fromOffcut} is2d={false} sourceLabel={recordedSource} />
                                 )}
                             </div>
                         )}
@@ -139,7 +149,7 @@ export default function CorrectProfileOffcutModal({ event, orderId, target, onCo
                                     }}>Nothing usable (damaged)</button>
                                 </div>
                                 <p style={{ fontSize: '0.7rem', color: '#475569', margin: '0.5rem 0 0' }}>
-                                    This describes what's really left of {fromOffcut ? `Offcut #${event.offcut_id}` : 'the bar'} above — it applies whether or not you also replace the source below.
+                                    This describes what's really left of {recordedSource} above — it applies whether or not you also replace the source below.
                                     If none of it was used, tick "never used" above instead.
                                 </p>
 
@@ -158,7 +168,7 @@ export default function CorrectProfileOffcutModal({ event, orderId, target, onCo
                             </>
                         )}
 
-                        {replacing && (
+                        {replacing && (!unused || fate) && (
                             <div style={{ marginTop: '0.25rem' }}>
                                 <span style={{ fontSize: '0.62rem', fontWeight: 700, color: '#475569', letterSpacing: '0.08em', textTransform: 'uppercase', display: 'block', margin: '1rem 0 0.375rem' }}>
                                     Replacement Source
@@ -176,11 +186,14 @@ export default function CorrectProfileOffcutModal({ event, orderId, target, onCo
                                     {!preview.loading && !preview.error && rep && (
                                         <p style={{ color: '#94a3b8', margin: 0 }}>
                                             <span style={{ color: '#fbbf24', fontWeight: 700 }}>Preview:</span>{' '}
-                                            {fmtLen(rep.length_used)} from {rep.source === 'offcut' ? `Offcut #${rep.offcut_id} (${fmtLen(rep.offcut_length)})` : 'a new bar'}
+                                            {fmtLen(rep.length_used)} from {rep.source === 'offcut' ? `${sourceName(rep)} (${fmtLen(rep.offcut_length)})` : 'a new bar'}
                                             {rep.remainder_created > 0 ? `, leaves ${fmtLen(rep.remainder_created)}` : ', nothing left over'}
                                         </p>
                                     )}
                                 </div>
+                                {!preview.loading && !preview.error && planned && (
+                                    <NewBarLeftover planned={planned} answer={answer} onChange={setLeftover} />
+                                )}
                             </div>
                         )}
 

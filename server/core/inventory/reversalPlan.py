@@ -113,6 +113,32 @@ def default_physical_state(item: OrderItem) -> str:
     return PHYS_UNKNOWN
 
 
+def corrected_as_made(db: Session, sources: list) -> bool:
+    """Has a manager correction recorded that this line's cut was physically made?
+
+    Such an event carries `cut_confirmed` (core/inventory/cutCorrection.mark_cut_made). A
+    leftover re-entered by a correction says the same - somebody measured what the cut left -
+    and that is how corrections made before the mark existed are recognised. Undoing the
+    correction takes both away, so a mistaken one never locks the line."""
+    for src in sources:
+        if not isinstance(src, dict):
+            continue
+        if src.get("cut_confirmed"):
+            return True
+        if src.get("owns_consumption") is False or src.get("superseded"):
+            continue  # superseded: the cut was moved off this source, so its leftover proves nothing
+        ids = [src.get("remainder_piece_id")] + [r.get("piece_id") for r in src.get("remainders_created") or []]
+        for pid in ids:
+            piece = ledger.get_piece(db, pid)
+            if piece is not None and piece.origin == ledger.ORIGIN_CORRECTION:
+                return True
+    return False
+
+
+NOT_CUT_REFUSED = ("a cutting correction already recorded this cut as made. If that was wrong, "
+                   "undo the correction first (the order's change history)")
+
+
 def line_ref(item_id: int, line_idx: int) -> str:
     """Stable handle for one cut line, for the confirmation payload."""
     return f"{item_id}:{line_idx}"
@@ -365,7 +391,8 @@ def plan_line(db: Session, item: OrderItem, line_idx: int, line: dict,
     # cannot hand back everything it took.
     reconstructable = bool(reversals) and all(r.reversible for r in reversals)
 
-    default_state = default_physical_state(item)
+    made = corrected_as_made(db, sources)
+    default_state = PHYS_ALREADY_CUT if made else default_physical_state(item)
     later_cuts, returns = _later_cuts_and_returns(db, item, line, sources, reversals, is_2d)
     requires_answer = (
         default_state == PHYS_UNKNOWN
@@ -401,6 +428,8 @@ def plan_line(db: Session, item: OrderItem, line_idx: int, line: dict,
         "event_count": len(reversals),
         "default_physical_state": default_state,
         "requires_explicit_answer": requires_answer,
+        # Why "Not cut" can't be the answer for this line, or None (see corrected_as_made).
+        "not_cut_refused": NOT_CUT_REFUSED if made else None,
         "allowed_resolutions": list(OFFERED_RESOLUTIONS),
         "default_resolution": DEFAULT_ALREADY_CUT_RESOLUTION,
         "reconstructable": reconstructable,
@@ -566,8 +595,15 @@ def _assign_sheet_groups(lines: list) -> None:
             members.setdefault(find(groups[0]), []).append(line)
     for root, group_lines in members.items():
         shared = len(group_lines) > 1
+        # One sheet, one answer: a correction on any of its lines speaks for all of them.
+        refused = next((l["not_cut_refused"] for l in group_lines if l.get("not_cut_refused")), None)
         for line in group_lines:
             line["sheet_group"] = f"sheet:{root[:10]}" if shared else None
+            if refused and not line.get("not_cut_refused"):
+                line["not_cut_refused"] = refused
+                line["default_physical_state"] = PHYS_ALREADY_CUT
+                if line.get("will_reverse") is not False:
+                    line["requires_explicit_answer"] = True
     for line in lines:
         line.setdefault("sheet_group", None)
         line.pop("_groups", None)
@@ -670,17 +706,21 @@ class ReversalDecisions:
         return bool(self.by_line)
 
 
-def validate_decisions(plan: dict, submitted: Optional[dict], *, lenient: bool = False) -> ReversalDecisions:
+def validate_decisions(plan: dict, submitted: Optional[dict], *, lenient: bool = False,
+                       require_all: bool = False) -> ReversalDecisions:
     """Turn a submitted {line_ref: {physicalState, resolution}} payload into decisions.
 
     Raises ValueError, which the order endpoints surface as a 422, when:
       - a line that requires an explicit answer did not get one
       - an answer names an unknown line, state or resolution
+      - "not cut" is given for a cut a correction already recorded as made
       - any line is answered (or defaults to) UNKNOWN
 
     A line that does not require an explicit answer falls back to its prefilled default,
     so the common case — cancelling an order nothing has been cut for yet — needs no
-    payload at all and behaves exactly as it did before Phase 3.
+    payload at all and behaves exactly as it did before Phase 3. `require_all` (an edit from the
+    screens) switches that off: a default is a guess, and a wrong one puts material on the
+    books that is not on the rack.
     """
     submitted = submitted or {}
     known = {l["line_ref"]: l for l in plan["lines"]}
@@ -696,6 +736,7 @@ def validate_decisions(plan: dict, submitted: Optional[dict], *, lenient: bool =
     by_line = {}
     missing = []
     unresolved = []
+    refused = []
 
     for ref, line in known.items():
         # A line on an item the edit leaves untouched isn't moving, so it needs no decision
@@ -715,7 +756,7 @@ def validate_decisions(plan: dict, submitted: Optional[dict], *, lenient: bool =
         answered_by = "operator" if state is not None else "default"
 
         if state is None:
-            if line["requires_explicit_answer"] and not lenient:
+            if (require_all or line["requires_explicit_answer"]) and not lenient:
                 missing.append(f"{line['product_name'] or 'item'} ({line['cut_description']})")
                 continue
             state = line["default_physical_state"]
@@ -728,6 +769,12 @@ def validate_decisions(plan: dict, submitted: Optional[dict], *, lenient: bool =
         if state == PHYS_UNKNOWN:
             unresolved.append(f"{line['product_name'] or 'item'} ({line['cut_description']})")
             continue
+
+        if state == PHYS_NOT_CUT and line.get("not_cut_refused"):
+            if not lenient:
+                refused.append(f"{line['product_name'] or 'item'} ({line['cut_description']})")
+                continue
+            state = PHYS_ALREADY_CUT  # a dry run: what the save will be told to say
 
         if state == PHYS_ALREADY_CUT:
             resolution = resolution or line["default_resolution"]
@@ -745,7 +792,7 @@ def validate_decisions(plan: dict, submitted: Optional[dict], *, lenient: bool =
             key = str(lc["item_id"])
             lc_state = given.get(key) or given.get(lc["item_id"])
             if lc_state is None:
-                lc_state = lc.get("default_state")
+                lc_state = None if require_all else lc.get("default_state")
                 if lc_state in (None, PHYS_UNKNOWN):
                     if lenient:
                         lc_state = PHYS_NOT_CUT
@@ -764,6 +811,8 @@ def validate_decisions(plan: dict, submitted: Optional[dict], *, lenient: bool =
             "later_cuts": later_answers,
         }
 
+    if refused:
+        raise ValueError('"Not cut" can\'t be the answer for ' + "; ".join(refused) + f": {NOT_CUT_REFUSED}.")
     if missing:
         raise ValueError(
             "Confirm whether the cutting has been done for: " + "; ".join(missing) + "."

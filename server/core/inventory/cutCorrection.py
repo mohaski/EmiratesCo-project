@@ -54,7 +54,52 @@ FATES = (FATE_AVAILABLE, FATE_AVOID, FATE_SCRAP, FATE_REMEASURE, FATE_MISSING)
 # the piece itself is left exactly as the undo left it.
 FATE_RECLAIMED = "reclaimed"
 
+# What is really left of a new bar a correction opened (model.NewBarLeftover).
+LEFT_KEPT = "kept"          # the planned leftover is on the rack
+LEFT_MEASURED = "measured"  # something shorter is
+LEFT_NONE = "none"          # nothing usable is
+LEFT_NOT_CUT = "not_cut"    # the bar isn't cut yet: the leftover is a plan, as for any sale
+
 _EPS = 0.5  # mm / 0.5 of a bar unit is far coarser than needed; see _validate_parts
+
+
+def mark_cut_made(events) -> None:
+    """Record on these cutting events that the cut is physically made, because a correction said
+    so. A later edit or cancel then can't be told "not cut" (reversalPlan.corrected_as_made),
+    which would put a bar back together on the books that is in two pieces on the floor."""
+    for ev in events:
+        ev["cut_confirmed"] = {"by": "correction", "at": nairobi_now().isoformat()}
+
+
+def apply_new_bar_leftover(db: Session, product: Product, variant: Optional[Variant], event: dict,
+                           answer: dict, item_id: Optional[int] = None) -> None:
+    """What the manager says a replacement's NEW bar really left (model.NewBarLeftover): book
+    that, not the arithmetic. Mutates `event`."""
+    from core.inventory.inventoryService import correct_profile_offcut_event
+
+    planned = float(event.get("remainder_created") or 0)
+    shown = answer.get("planned")
+    if event.get("source") != "full_bar" or (shown is not None and abs(float(shown) - planned) > 0.01):
+        raise ValueError("The replacement has changed since you checked it. Look at the preview again and "
+                         "confirm what is left of the bar.")
+    state = answer.get("state")
+    if state == LEFT_MEASURED:
+        length = float(answer.get("length") or 0)
+        if length <= 0:
+            raise ValueError("Enter the length that is really left of the new bar")
+        if length > planned + 0.01:
+            raise ValueError(f"This cut leaves {planned:g} of the new bar at most, not {length:g}")
+        left = length
+    elif state == LEFT_NONE:
+        left = 0.0
+    elif state in (LEFT_KEPT, LEFT_NOT_CUT):
+        left = planned
+    else:
+        raise ValueError(f"Unknown answer for the new bar's leftover: {state}")
+    if abs(left - planned) > 0.01:
+        correct_profile_offcut_event(db, product, variant, event, left, False, item_id=item_id)
+    if state != LEFT_NOT_CUT:
+        mark_cut_made([event])
 
 
 def plan_unused(db: Session, src: dict, is_2d: bool):
@@ -308,7 +353,7 @@ def resolve_assigned(db: Session, product: Product, variant: Optional[Variant], 
         if token.startswith("original:"):
             row, label = _original_row(token, original_rows or []), "The original"
         elif token.isdigit():
-            row, label = int(token), f"Offcut #{token}"
+            row, label = int(token), ledger.row_name(db, int(token))
         elif token not in ("new", "auto"):
             raise ValueError(f"Unknown replacement source: {token}")
 
@@ -376,6 +421,7 @@ def glass_source_unused(db: Session, product: Product, variant: Optional[Variant
         "before": list(event.get("remainders_created") or []), "after": [],
         "replacement_events": replacement, "replacement_events_by_line": by_line,
         "voided_lines": sorted({li for li, _ in members}), "fate": fate,
+        "all_chosen": all(p["source"] != "auto" for p in pieces),
         "original": _rows_snapshot(db, original_rows),
     }
 
@@ -403,9 +449,11 @@ def glass_piece_options(db: Session, product: Product, variant: Optional[Variant
             elif c["source_id"] != exclude_row:
                 fits.setdefault(c["source_id"], (c["source_w"], c["source_h"], []))[2].extend(positions)
     offcuts = []
+    piece_ids = ledger.available_piece_ids(db, fits)
     for rid, (w, h, positions) in fits.items():
         row = db.get(Offcut, rid)
         offcuts.append({"offcutId": rid, "width": w, "height": h, "quantity": row.quantity if row else 1,
+                        "piece_ids": piece_ids.get(rid, []),
                         "original": originals.get(rid), "fits": sorted(positions)})
     offcuts.sort(key=lambda o: (o["original"] is None, o["width"] * o["height"]))
     return {"pieces": pieces, "offcuts": offcuts,
@@ -449,6 +497,7 @@ def profile_source_unused(db: Session, product: Product, variant: Optional[Varia
         line["source_pref"] = "new"
     line.setdefault("offcut_sources", []).append(replacement)
     return {"before": before, "after": None, "replacement_event": replacement, "fate": fate,
+            "all_chosen": bool(use_original or force_new_bar or forced_offcut_id is not None),
             "original": _rows_snapshot(db, original_rows)}
 
 
@@ -463,7 +512,9 @@ def profile_candidates(db: Session, product: Product, variant: Optional[Variant]
         holdScope.visible_to_scope(),  # never an open sale window's private remainder
     ).order_by(Offcut.length.asc())).all()
     provisional = holdScope.describe_rows(db, rows)
+    piece_ids = ledger.available_piece_ids(db, [r.offcutId for r in rows])
     offcuts = [{"offcutId": r.offcutId, "length": r.length, "quantity": r.quantity, "original": originals.get(r.offcutId),
+                "piece_ids": piece_ids.get(r.offcutId, []),
                 "provisional": provisional.get(r.offcutId, [])}
                for r in rows if r.offcutId != exclude_row and (r.width is None or r.width == 0)]
     # The order's original pieces first, then ordinary offcuts, then provisional ones (pieces

@@ -1,5 +1,5 @@
 from pydantic import BaseModel
-from typing import Optional, List, Dict, Any, Union
+from typing import Optional, List, Dict, Any, Literal, Union
 from uuid import UUID
 
 class OrderItemRequest(BaseModel):
@@ -218,6 +218,13 @@ class CorrectOffcutResponse(BaseModel):
     after: List[Dict[str, Any]]
     replacement_events: List[Dict[str, Any]] = []
 
+class NewBarLeftover(BaseModel):
+    """What the manager saw on the rack after a correction re-supplied a cut from a NEW bar.
+    That leftover used to be booked from arithmetic alone, and one in six was never found."""
+    state: Literal["kept", "measured", "none", "not_cut"]   # not_cut: booked as planned, for the cutter
+    length: Optional[float] = None    # measured: what is really left
+    planned: Optional[float] = None   # what the screen showed; refused if the replacement changed since
+
 class CorrectProfileOffcutRequest(BaseModel):
     """Payload for correcting a single 1D (bar/profile) offcut_sources entry —
     the 1D analogue of CorrectOffcutRequest. new_remainder_length always
@@ -243,6 +250,8 @@ class CorrectProfileOffcutRequest(BaseModel):
     force_new_source: bool = False
     use_original: bool = False
     original_part: int = 0
+    # Only when the replacement comes from a new bar that leaves something.
+    new_bar_leftover: Optional[NewBarLeftover] = None
     # The event as the screen showed it; refused (409) if it has changed. Optional.
     expected_event: Optional[Dict[str, Any]] = None
 
@@ -363,6 +372,8 @@ class ReversalPlanLine(BaseModel):
     later_cuts: List[LaterCut] = []
     # What comes back for each answer, in pieces - e.g. {"not_cut": ["13.00 (6.00 + 7.00)"]}.
     returns: Dict[str, List[str]] = {}
+    # Set when "not cut" can't be the answer: a correction already recorded the cut as made.
+    not_cut_refused: Optional[str] = None
     # Correction screen only: what was answered for this line originally.
     previous_answer: Optional[Dict[str, Any]] = None
 

@@ -75,22 +75,24 @@ function ChainView({ chain }) {
     );
 }
 
-function StateButtons({ states, value, onPick, small = false }) {
+function StateButtons({ states, value, onPick, small = false, disabled = null }) {
     return (
         <div style={{ display: 'flex', gap: '0.5rem' }}>
             {states.map(s => {
                 const active = value === s.id;
+                const off = disabled === s.id;
                 return (
                     <button
                         key={s.id}
                         type="button"
                         data-state={s.id}
+                        disabled={off}
                         onClick={() => onPick(s.id)}
                         style={{
                             flex: 1, display: 'flex', flexDirection: small ? 'row' : 'column', alignItems: 'center',
                             justifyContent: 'center', gap: '0.25rem',
-                            padding: small ? '0.35rem 0.375rem' : '0.5rem 0.375rem', borderRadius: '0.75rem', cursor: 'pointer',
-                            border: active ? `1px solid ${s.color}80` : '1px solid rgba(255,255,255,0.08)',
+                            padding: small ? '0.35rem 0.375rem' : '0.5rem 0.375rem', borderRadius: '0.75rem', cursor: off ? 'not-allowed' : 'pointer',
+                            opacity: off ? 0.35 : 1, border: active ? `1px solid ${s.color}80` : '1px solid rgba(255,255,255,0.08)',
                             background: active ? `${s.color}1f` : 'rgba(255,255,255,0.03)',
                             color: active ? s.color : '#64748b', transition: 'all 0.15s ease',
                         }}
@@ -105,8 +107,9 @@ function StateButtons({ states, value, onPick, small = false }) {
 }
 
 export function LineRow({ line, answer, onAnswer, expanded, onToggle, sheetMates = [], showDefault = true }) {
-    // showDefault=false (cancel): nothing looks chosen until the operator chooses it.
-    const state = answer?.physicalState ?? (!showDefault || line.requires_explicit_answer ? null : line.default_physical_state);
+    // showDefault=false (cancel, edit): nothing looks chosen until the operator chooses it.
+    const given = answer?.physicalState === 'not_cut' && line.not_cut_refused ? null : answer?.physicalState;
+    const state = given ?? (!showDefault || line.requires_explicit_answer ? null : line.default_physical_state);
     const meta = stateMeta(state);
     const answered = lineAnswered(line, answer);
     const laterCuts = line.later_cuts || [];
@@ -164,12 +167,18 @@ export function LineRow({ line, answer, onAnswer, expanded, onToggle, sheetMates
                     <StateButtons
                         states={PHYSICAL_STATES}
                         value={state}
+                        disabled={line.not_cut_refused ? 'not_cut' : null}
                         onPick={id => onAnswer({
                             physicalState: id,
                             resolution: id === 'already_cut' ? (line.default_resolution || 'return_to_pool') : null,
                             laterCuts: { ...(answer?.laterCuts || {}) },
                         })}
                     />
+                    {line.not_cut_refused && (
+                        <div data-testid="not-cut-refused" style={{ fontSize: '0.7rem', color: '#fbbf24' }}>
+                            &quot;Not cut&quot; can&apos;t be chosen: {line.not_cut_refused}.
+                        </div>
+                    )}
                     {state && returns[state]?.length > 0 && (
                         <div style={{ fontSize: '0.7rem', color: '#94a3b8' }}>
                             <span style={{ color: '#475569' }}>Comes back: </span>
@@ -248,7 +257,7 @@ export function CutQuestions({ lines, answers, onChange, initiallyExpanded = 'fi
 }
 
 // requireAnswers: every line must be answered by the operator - nothing is taken on trust from
-// its default (cancelling an order, like an edit's cut questions).
+// its default (cancelling an order, and an edit's cut questions).
 export default function ResolveCutsModal({ plan, onClose, onConfirm, actionLabel = 'Continue', notice = null, initialAnswers = null, requireAnswers = false }) {
     // Lines an edit leaves untouched come back flagged will_reverse:false - their material
     // never moves, so asking about them would be noise.

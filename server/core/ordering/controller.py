@@ -187,7 +187,7 @@ async def edit_order(
     current_user = Depends(get_current_user),
 ):
     """Edit an existing order: restores stock, replaces items, writes audit log."""
-    result = orderService.update_order(order_id, order_data, db, current_user)
+    result = orderService.update_order(order_id, order_data, db, current_user, require_answers=True)
     background_tasks.add_task(manager.broadcast, "orders_updated")
     background_tasks.add_task(manager.broadcast, "products_updated")
     return result
@@ -243,7 +243,7 @@ async def correct_profile_offcut(
 
 def _correction_opts(body) -> dict:
     return body.model_dump(include={"source_unused", "source_fate", "remeasure", "force_new_source", "use_original",
-                                    "original_part", "assignments", "expected_event"})
+                                    "original_part", "assignments", "expected_event", "new_bar_leftover"})
 
 
 @router.post("/{order_id}/correct-offcut/preview")

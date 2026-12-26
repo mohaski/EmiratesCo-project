@@ -7,6 +7,8 @@
 /** Is this line fully answered - its own cut and every later cut from the same material? */
 export function lineAnswered(line, answer) {
     if (!answer?.physicalState || answer.physicalState === 'unknown') return false;
+    // A correction recorded this cut as made: the server refuses "not cut" for it.
+    if (answer.physicalState === 'not_cut' && line.not_cut_refused) return false;
     return (line.later_cuts || []).every(lc => {
         const v = answer.laterCuts?.[String(lc.item_id)];
         return v === 'not_cut' || v === 'already_cut';

@@ -437,7 +437,8 @@ export default function CheckoutPage() {
                 plan = await api.orderService.previewReversalPlan(
                     editOrderId, cartItems.map(mapItemForBackend));
             } catch (err) {
-                // Advisory pre-check only — the edit call enforces the rules server-side.
+                // Advisory pre-check only — the edit call enforces the rules server-side, and
+                // refuses the save if it disturbs a cut nobody was asked about.
                 console.error('Failed to preview the reversal plan', err);
                 return await submitOrder(null, null);
             }
@@ -512,6 +513,7 @@ export default function CheckoutPage() {
                         submitOrder(confirmations, token);
                     }}
                     actionLabel="Confirm & Save"
+                    requireAnswers
                 />
             )}
 
