@@ -422,6 +422,8 @@ class OrderOperation(BaseModel):
     cut_confirmations: List[Dict[str, Any]] = []
     undoes_op_id: Optional[str] = None
     undone_by_op_id: Optional[str] = None
+    # What a cut correction did ("Clear 5mm: leftover 600x400mm -> 600x500mm"); None otherwise.
+    description: Optional[str] = None
     can_undo: bool = False
 
 
@@ -452,6 +454,9 @@ class UndoPreviewResponse(BaseModel):
     money_note: Optional[str] = None
     # Money the change being undone recorded (+ collected, - refunded); 0 when none.
     money_moved: float = 0.0
+    # Undoing a cut correction: later orders moved off material it had put back, each
+    # {order_id, order_no, op_id, already_cut, text}.
+    moves: List[Dict[str, Any]] = []
 
 
 

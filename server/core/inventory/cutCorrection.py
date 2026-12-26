@@ -48,6 +48,11 @@ FATE_SCRAP = "scrap"           # damaged
 FATE_REMEASURE = "remeasure"   # damaged, but one or more parts of it are usable
 FATE_MISSING = "missing"       # doesn't exist
 FATES = (FATE_AVAILABLE, FATE_AVOID, FATE_SCRAP, FATE_REMEASURE, FATE_MISSING)
+# Internal only, never accepted from a request: the source was handed out by a cut correction
+# that has since been UNDONE, and the undo has already put the piece back where it was before
+# that correction (core/audit/undo.py, "RECLAIMING"). This order's cut moves to another source;
+# the piece itself is left exactly as the undo left it.
+FATE_RECLAIMED = "reclaimed"
 
 _EPS = 0.5  # mm / 0.5 of a bar unit is far coarser than needed; see _validate_parts
 
@@ -98,6 +103,10 @@ def _validate_parts(remeasure, is_2d: bool, piece) -> None:
 
 
 def _validate(fate: str, remeasure, is_2d: bool, full_unit: bool, uses_original: bool, piece=None) -> None:
+    if fate == FATE_RECLAIMED:
+        if uses_original:
+            raise ValueError("A reclaimed source can't be chosen again for this order")
+        return
     if fate not in FATES:
         raise ValueError(f"Unknown choice for the original source: {fate}")
     if fate == FATE_REMEASURE:
@@ -132,6 +141,9 @@ def _return_source(db, product, variant, rev, is_2d: bool, fate: str, remeasure,
 
     piece = rev.source_piece
     full_unit = rev.kind == resolver.KIND_FULL_UNIT
+
+    if fate == FATE_RECLAIMED:
+        return []  # the undo that reclaimed it has already put it where it belongs
 
     if fate == FATE_MISSING:
         ledger.retire_piece(db, piece, reason="source never used - reported missing")
@@ -194,8 +206,9 @@ def _original_row(token: str, original_rows: list) -> int:
 
 def _void(line: dict, event: dict, fate: str) -> None:
     line["offcut_sources"] = [e for e in (line.get("offcut_sources") or []) if e is not event]
+    reason = "source_reclaimed" if fate == FATE_RECLAIMED else "source_never_used"
     line.setdefault("voided_sources", []).append({
-        **event, "voided": {"reason": "source_never_used", "fate": fate, "at": nairobi_now().isoformat()},
+        **event, "voided": {"reason": reason, "fate": fate, "at": nairobi_now().isoformat()},
     })
     # A manual pick named the source that wasn't used; the line's material is now whatever
     # replaced it, so a later re-cut must not go looking for that piece again.

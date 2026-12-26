@@ -358,7 +358,7 @@ async def undo_operation(
     db: Session = Depends(get_session),
     current_user = Depends(get_current_user),
 ):
-    """Undo an order edit or cancellation exactly (manager/CEO, cancel PIN, reason)."""
+    """Undo an order edit, cancellation or cutting correction exactly (manager/CEO, cancel PIN, reason)."""
     result = operationsService.undo(op_id, body.pin, body.reason, db, current_user, body.moneyHandled)
     background_tasks.add_task(manager.broadcast, "orders_updated")
     background_tasks.add_task(manager.broadcast, "products_updated")

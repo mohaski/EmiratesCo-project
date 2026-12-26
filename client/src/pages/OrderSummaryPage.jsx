@@ -242,10 +242,14 @@ export default function OrderSummaryPage() {
     const canMarkCuttingDone = ['cashier', 'admin'].includes(user?.role);
 
     const orderId = order?.orderId;
+    // Bumped on every reload of the order, so "Changes to this order" reloads with it: a
+    // correction, cancel or cutting report made here (or on another device) adds an operation.
+    const [changesVersion, setChangesVersion] = useState(0);
     const refreshOrder = useCallback(async () => {
         if (!orderId) return;
         const full = await api.orderService.getOrder(orderId);
         setOrder(prev => ({ ...full, id: full.orderId, customer: prev?.customer }));
+        setChangesVersion(v => v + 1);
     }, [orderId]);
 
     // Another device editing, cancelling or correcting this order: show its current records,
@@ -548,7 +552,7 @@ export default function OrderSummaryPage() {
 
                     {canEditOrCancel && (
                         <Card title="Changes to this order">
-                            <OrderChanges orderId={order.orderId} onChanged={refreshOrder}
+                            <OrderChanges orderId={order.orderId} version={changesVersion} onChanged={refreshOrder}
                                 notify={m => showToast(m, 'success')} />
                         </Card>
                     )}

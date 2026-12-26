@@ -57,8 +57,12 @@ OP_WINDOW_RELEASE = "window_release"
 OP_WINDOW_EXPIRE = "window_expire"
 WINDOW_KINDS = (OP_WINDOW_CART, OP_WINDOW_RELEASE, OP_WINDOW_EXPIRE)
 
-# Operations whose effects the undo tool can reverse.
-UNDOABLE_KINDS = (OP_EDIT, OP_CANCEL)
+# Operations whose effects the undo tool can reverse. A cut correction is undone from its
+# journal like an edit, plus one extra step for material it put back that another order has
+# since been given (core/audit/undo.py, "RECLAIMING").
+UNDOABLE_KINDS = (OP_EDIT, OP_CANCEL, OP_CUT_CORRECTION)
+# Of those, the ones that can be re-run with corrected cut answers.
+CORRECTABLE_KINDS = (OP_EDIT, OP_CANCEL)
 
 STATUS_APPLIED = "applied"
 STATUS_UNDONE = "undone"

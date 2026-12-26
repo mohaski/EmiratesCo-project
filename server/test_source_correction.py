@@ -357,22 +357,19 @@ def c_profile():
           (40, [(3.5, "available")]))
     w.close()
 
-    print("\n--- C6. Corrections stay outside Undo (unchanged): refused, nothing moves ---")
+    print("\n--- C6. A correction can be undone: exactly the state before it ---")
     w = World("bar")
     w.offcut(5.0)
     o, i = w.sale([M.line_cut_1d(4.0)])
+    before = (w.stock(), w.pool(), copy.deepcopy(w.item(o).details))
     w.correct_1d(o, i, source_unused=True, source_fate="avoid")
-    after = (w.stock(), w.pool(), copy.deepcopy(w.item(o).details))
+    check("the correction changed something", (w.stock(), w.pool(), w.item(o).details) != before, True)
     op = w.db.exec(select(StockOperation).where(StockOperation.order_id == o.orderId)
                    .order_by(StockOperation.created_at.desc())).first()
     check("the correction is journaled as its own operation", op.kind, "cut_correction")
-    try:
-        undo_engine.undo_operation(w.db, op.op_id, actor=w.fu, reason="test")
-        check("undo refused", False, True)
-    except undo_engine.UndoRefused:
-        w.db.rollback()
-        check("undo refused", True, True)
-    check("nothing moved", (w.stock(), w.pool(), w.item(o).details), after)
+    undo_engine.undo_operation(w.db, op.op_id, actor=w.fu, reason="test")
+    w.db.commit()
+    check("undo restores stock, pool and the cut records", (w.stock(), w.pool(), w.item(o).details), before)
     w.ok("C6")
     w.close()
 

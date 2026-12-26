@@ -8,6 +8,10 @@ For each open order:
   cancel + undo   the same for a cancellation
   edit + correct  re-run the edit with the same answers: stock and the offcut pool must end
                   where the edit alone left them
+  cut correction + undo
+                  correct the order's first cut (the leftover re-measured; then, separately, its
+                  source never used), undo it, and require exactly the state before. A correction
+                  the shop's data doesn't allow (e.g. its leftover was cut since) is skipped.
 
     python audit_undo_live.py            # all open orders
     python audit_undo_live.py 201 204    # just these
@@ -92,6 +96,57 @@ def edit_once(db, order_id, user):
     return op.op_id, answers
 
 
+def first_cut(db, order_id):
+    """The first cut on the order that consumed a ledgered piece: (item, line_idx, event_idx, event)."""
+    from entities.orderItems import OrderItem
+    for it in db.exec(select(OrderItem).where(OrderItem.order_id == order_id).order_by(OrderItem.item_id)).all():
+        for li, line in enumerate((it.details or {}).get("lineItems") or []):
+            if not isinstance(line, dict):
+                continue
+            for ei, ev in enumerate(line.get("offcut_sources") or []):
+                if isinstance(ev, dict) and ev.get("owns_consumption", True) and ev.get("source_piece_id"):
+                    return it, li, ei, ev
+    return None
+
+
+def correct_once(db, order_id, user, how):
+    """Make one cut correction on the order's first cut. None if there is nothing to correct
+    that way; raises HTTPException when the shop's data refuses it."""
+    from core.ordering import model
+    found = first_cut(db, order_id)
+    if found is None:
+        return None
+    it, li, ei, ev = found
+    if "cuts" in ev:  # glass
+        rems = [{"width": r["width"], "height": r["height"]} for r in ev.get("remainders_created") or []]
+        opts = {}
+        if how == "remeasure":
+            if not rems or rems[0]["width"] <= 20:
+                return None
+            rems[0]["width"] -= 10
+        else:
+            rems, opts = [], {"source_unused": True, "source_fate": "available"}
+        orderService.correct_offcut_for_order_item(
+            order_id, it.item_id, li, ei, [model.OffcutRemainderInput(**r) for r in rems], [], None,
+            "live audit", db, user, **opts)
+    else:
+        rem = float(ev.get("remainder_created") or 0)
+        if how == "remeasure":
+            if rem <= 0.1:
+                return None
+            orderService.correct_profile_offcut_for_order_item(
+                order_id, it.item_id, li, ei, round(rem - 0.1, 2), False, None, "live audit", db, user)
+        else:
+            orderService.correct_profile_offcut_for_order_item(
+                order_id, it.item_id, li, ei, 0.0, False, None, "live audit", db, user,
+                source_unused=True, source_fate="available")
+    from entities.opJournal import StockOperation
+    db.expire_all()
+    return db.exec(select(StockOperation).where(StockOperation.order_id == order_id,
+                                                StockOperation.kind == "cut_correction")
+                   .order_by(StockOperation.created_at.desc())).first().op_id
+
+
 def check(order_id, user):
     problems = []
     # edit + undo
@@ -127,31 +182,54 @@ def check(order_id, user):
     return problems
 
 
+def check_corrections(order_id, user):
+    """cut correction + undo. [] when fine, None when there was nothing to correct."""
+    from fastapi import HTTPException
+    problems, tried = [], False
+    for how in ("remeasure", "unused"):
+        with live_session() as db:
+            before = snapshot(db, order_id)
+            try:
+                op_id = correct_once(db, order_id, user, how)
+            except HTTPException:
+                db.rollback()
+                continue  # the data doesn't allow this correction here
+            if op_id is None:
+                continue
+            tried = True
+            db.commit()
+            undo_engine.undo_operation(db, op_id, actor=user, reason="audit")
+            db.commit()
+            problems += [f"correction({how})+undo: {d}" for d in diff(before, snapshot(db, order_id))]
+    return problems if tried else None
+
+
 def main():
     with live_session() as db:
         user = Manager(db.exec(select(User)).first().userId)
         wanted = [int(a) for a in sys.argv[1:] if a.isdigit()]
         ids = wanted or [o.orderId for o in db.exec(select(Order).where(
             Order.status.not_in(["cancelled", "completed"])).order_by(Order.orderId)).all()]
-    tally, failures = Counter(), []
-    for oid in ids:
-        try:
-            res = check(oid, user)
-        except Exception as e:  # a refusal or crash is a finding too
-            detail = getattr(e, "detail", None) or getattr(e, "reasons", None) or str(e)
-            failures.append((oid, f"RAISED {type(e).__name__}: {str(detail)[:200]}"))
-            tally["raised"] += 1
-            continue
-        if res is None:
-            tally["n/a"] += 1
-        elif res:
-            tally["problems"] += 1
-            failures += [(oid, p) for p in res]
-        else:
-            tally["ok"] += 1
-    print("UNDO AUDIT (every change rolled back):", dict(tally))
-    for oid, p in failures:
-        print(f"  order {oid}: {p}")
+    for title, fn in (("edit/cancel undo", check), ("cut correction undo", check_corrections)):
+        tally, failures = Counter(), []
+        for oid in ids:
+            try:
+                res = fn(oid, user)
+            except Exception as e:  # a refusal or crash is a finding too
+                detail = getattr(e, "detail", None) or getattr(e, "reasons", None) or str(e)
+                failures.append((oid, f"RAISED {type(e).__name__}: {str(detail)[:200]}"))
+                tally["raised"] += 1
+                continue
+            if res is None:
+                tally["n/a"] += 1
+            elif res:
+                tally["problems"] += 1
+                failures += [(oid, p) for p in res]
+            else:
+                tally["ok"] += 1
+        print(f"UNDO AUDIT, {title} (every change rolled back):", dict(tally))
+        for oid, p in failures:
+            print(f"  order {oid}: {p}")
 
 
 if __name__ == "__main__":

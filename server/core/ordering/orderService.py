@@ -1714,6 +1714,63 @@ def _correction_target(order_id: int, item_id: int, line_idx: int, event_idx: in
     return item, details, line_items, product, variant
 
 
+def _refuse_internal_fate(opts: dict) -> None:
+    """`reclaimed` is the undo tool's own fate (cutCorrection.FATE_RECLAIMED): it leaves the source
+    piece untouched, which is only right when an undo has just put that piece back. From a
+    request it would orphan the piece, so it is refused like any unknown choice."""
+    from core.inventory import cutCorrection as cc
+
+    if (opts.get("source_fate") or "") == cc.FATE_RECLAIMED:
+        raise HTTPException(status_code=422, detail=f"Unknown choice for the original source: {cc.FATE_RECLAIMED}")
+
+
+_FATE_WORDS = {
+    "available": "put back", "avoid": "put back, not for this order", "scrap": "scrapped",
+    "remeasure": "re-measured", "missing": "reported missing", "reclaimed": "taken back by an undo",
+}
+
+
+def _sizes_2d(remainders) -> str:
+    sizes = [f"{float(r.get('width') or 0):.0f}x{float(r.get('height') or 0):.0f}mm" for r in remainders or []]
+    return ", ".join(sizes) or "none"
+
+
+def correction_description(product, variant, opts: dict, result: dict, *, is_2d: bool,
+                           failed: int = 0, replace_source: bool = False) -> str:
+    """One line saying what a cut correction did - shown in the order's change history, where
+    several corrections on one order otherwise all read "Cutting correction"."""
+    name = " ".join(x for x in (getattr(product, "name", None), getattr(variant, "name", None)) if x) or "Item"
+    if opts.get("source_unused"):
+        fate = result.get("fate") or opts.get("source_fate") or "available"
+        what = f"source never used ({_FATE_WORDS.get(fate, fate)}), cut re-supplied"
+    elif failed:
+        what = f"{failed} missed cut{'' if failed == 1 else 's'} re-supplied"
+    elif replace_source:
+        what = "cut moved to another source"
+    elif is_2d:
+        what = f"leftover {_sizes_2d(result.get('before'))} → {_sizes_2d(result.get('after'))}"
+    else:
+        was = float((result.get("before") or {}).get("remainder_created") or 0)
+        now = float((result.get("after") or {}).get("remainder_created") or 0)
+        what = f"leftover {was:g} → {now:g}"
+    return f"{name}: {what}"
+
+
+def _record_correction_op(db, audit, description: str, **fields) -> None:
+    """Tie a correction's history row and its journaled operation together: the history row
+    carries the op id (the Activity Log's Undo button), the operation carries the history row
+    and a description (the order's change history)."""
+    op = current_op()
+    if op is None:
+        return
+    audit.after_snapshot = {**(audit.after_snapshot or {}), "op_id": op.op_id}
+    db.add(audit)
+    db.flush()
+    if op.row is not None:
+        op.row.edit_history_id = audit.id
+    record_summary(op, description=description, **fields)
+
+
 def _mirror_source_pref(details: dict, line_items: list, line_idxs) -> None:
     """A line a correction marked new-material-only (source_pref): mirror it onto the
     item-level copies the calculators rebuild their lines from (a glass cut piece, the half
@@ -1821,6 +1878,7 @@ def correct_offcut_for_order_item(
     replacement is the never-used source itself, chosen on purpose.
     """
     expected_event = opts.pop("expected_event", None)
+    _refuse_internal_fate(opts)
     item, details, line_items, product, variant = _correction_target(
         order_id, item_id, line_idx, event_idx, db, current_user, expected_event=expected_event)
     failed_cut_refs = [{"line_idx": fc.line_idx, "cut_idx": fc.cut_idx} for fc in failed_cuts]
@@ -1842,6 +1900,9 @@ def correct_offcut_for_order_item(
             notes=notes,
         )
         db.add(audit)
+        _record_correction_op(db, audit, correction_description(
+            product, variant, opts, result, is_2d=True, failed=len(failed_cut_refs)),
+            item_id=item_id, line_idx=line_idx, event_idx=event_idx)
         db.commit()
         db.refresh(item)
 
@@ -1908,6 +1969,7 @@ def preview_offcut_correction(order_id: int, body, db: Session, current_user) ->
 
     opts = body.model_dump(include={"source_unused", "source_fate", "remeasure", "force_new_source", "use_original",
                                     "original_part", "assignments"})
+    _refuse_internal_fate(opts)
     try:
         item, details, line_items, product, variant = _correction_target(
             order_id, body.item_id, body.line_idx, body.event_idx, db, current_user)
@@ -1997,6 +2059,7 @@ def correct_profile_offcut_for_order_item(
     a new bar goes back to STOCK, not into the offcut pool).
     """
     expected_event = opts.pop("expected_event", None)
+    _refuse_internal_fate(opts)
     item, details, line_items, product, variant = _correction_target(
         order_id, item_id, line_idx, event_idx, db, current_user, expected_event=expected_event)
 
@@ -2017,6 +2080,9 @@ def correct_profile_offcut_for_order_item(
             notes=notes,
         )
         db.add(audit)
+        _record_correction_op(db, audit, correction_description(
+            product, variant, opts, result, is_2d=False, replace_source=bool(replace_source)),
+            item_id=item_id, line_idx=line_idx, event_idx=event_idx)
         db.commit()
         db.refresh(item)
 
@@ -2039,6 +2105,7 @@ def preview_profile_offcut_correction(order_id: int, body, db: Session, current_
 
     opts = body.model_dump(include={"source_unused", "source_fate", "remeasure", "force_new_source", "use_original",
                                     "original_part", "assignments"})
+    _refuse_internal_fate(opts)
     try:
         item, details, line_items, product, variant = _correction_target(
             order_id, body.item_id, body.line_idx, body.event_idx, db, current_user)
