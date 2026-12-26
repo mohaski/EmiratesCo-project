@@ -1,7 +1,7 @@
 // Run with `npm test` (Node's built-in test runner, no extra packages).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { buildGlassPlan, paginateGlassSheet, stepText, leftoverText, pieceRanges, numRange, diagramBoxMm, textLines, SHEET } from './glassCutPlan.js';
+import { buildGlassPlan, paginateGlassSheet, stepText, leftoverText, pieceRanges, numRange, sourceLabel, diagramBoxMm, textLines, SHEET } from './glassCutPlan.js';
 import { order370, order211, order229, order161 } from './glassCutPlan.fixtures.js';
 
 const area = (r) => r.w * r.h;
@@ -158,4 +158,14 @@ test('card drawings never take more height than the card leaves them', () => {
             }
         }
     }
+});
+
+test('sources and kept leftovers go by the piece number', () => {
+    const plan = buildGlassPlan(order229);
+    const p = plan.panels.find(x => !x.dep);
+    Object.assign(p, { source: 'offcut', offcutId: 500, sourcePieceId: 41200 });
+    assert.equal(sourceLabel(p), 'Piece #41200');
+    assert.equal(sourceLabel({ ...p, sourcePieceId: null }), 'Offcut #500');
+    p.rems = [{ w: 600, h: 400, kind: 'keep', pieceId: 41201 }, { w: 90, h: 400, kind: 'waste', pieceId: 41202 }];
+    assert.equal(leftoverText(p), 'KEEP 600×400 #41201 · WASTE 90×400');
 });

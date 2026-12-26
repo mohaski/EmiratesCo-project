@@ -7,6 +7,7 @@ import { getCategoryAccent, hexToRgba } from '../utils/colors';
 import { subCategoriesFor, matchesSubCategory } from '../utils/subCategories';
 import ConfirmationModal from '../components/common/ConfirmationModal';
 import { parseServerDate } from '../utils/dates';
+import { pieceNames } from '../utils/cuttingInstructionFormat';
 import ProvisionalBadge from '../components/offcuts/ProvisionalBadge';
 
 const editInput = {
@@ -114,7 +115,9 @@ function OffcutRow({ row, selected, onToggleSelect, isEditing, onStartEdit, onCa
             <span style={{
                 fontSize: '0.65rem', color: '#475569', fontFamily: 'var(--font-mono)',
                 background: 'rgba(255,255,255,0.04)', borderRadius: '4px', padding: '1px 6px', flexShrink: 0,
-            }}>#{row.offcutId}</span>
+            }} title={`${(row.piece_ids || []).map(id => `#${id}`).join(', ') || 'No piece numbers'} (stock row ${row.offcutId})`}>
+                {pieceNames(row.piece_ids, row.offcutId, 4)}
+            </span>
 
             {isEditing && changedMeanwhile && (
                 <span style={{ fontSize: '0.68rem', color: '#fbbf24', fontWeight: 700, flexBasis: '100%' }}>

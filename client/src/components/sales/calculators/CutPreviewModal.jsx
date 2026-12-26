@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import api from '../../../services/api';
 import { extractErrorMessage } from '../../../utils/toast';
 import { useCart } from '../../../context/CartContext';
+import { sourceName } from '../../../utils/cuttingInstructionFormat';
 
 /**
  * Dry-run preview of how the 2D glass offcut engine would cut the current cart's
@@ -217,7 +218,7 @@ function CutDiagram({ result, eventIndex }) {
             borderRadius: '0.875rem', padding: '0.75rem', width: `${Math.max(displayW, 180)}px`,
         }}>
             <div style={{ fontSize: '0.68rem', color: '#94a3b8', marginBottom: '0.5rem', fontWeight: 700 }}>
-                {result.source === 'offcut' ? `Offcut #${result.offcut_id}` : `Sheet ${eventIndex + 1}`}
+                {result.source === 'offcut' ? sourceName(result) : `Sheet ${eventIndex + 1}`}
                 {cuts.length > 1 && <span style={{ color: '#22d3ee' }}> &middot; {cuts.length} pieces</span>}
                 {anyRotated && <span style={{ color: '#fbbf24' }}> &middot; rotated</span>}
             </div>

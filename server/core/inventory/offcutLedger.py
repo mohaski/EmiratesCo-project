@@ -501,6 +501,28 @@ def get_piece(db: Session, piece_id: Optional[int]) -> Optional[OffcutPiece]:
     return db.get(OffcutPiece, piece_id)
 
 
+def available_piece_ids(db: Session, row_ids: Iterable[int]) -> dict:
+    """{pool row: [piece numbers in it, the one that would be used first in front]} - the numbers
+    printed on worksheets. A row holding pieces from before the ledger lists fewer than it has."""
+    ids = [r for r in row_ids if r]
+    out: dict = {}
+    if not ledger_enabled() or not ids:
+        return out
+    for row_id, piece_id in db.exec(
+            select(OffcutPiece.offcut_row_id, OffcutPiece.piece_id)
+            .where(OffcutPiece.offcut_row_id.in_(ids), OffcutPiece.state == STATE_AVAILABLE)
+            .order_by(OffcutPiece.produced_at.asc(), OffcutPiece.piece_id.asc())).all():
+        out.setdefault(row_id, []).append(piece_id)
+    return out
+
+
+def row_name(db: Session, row_id: int) -> str:
+    """What to call a pool row in a message: the number of the piece it would hand out, as
+    worksheets print it, or the row itself when its pieces predate the ledger."""
+    ids = available_piece_ids(db, [row_id]).get(row_id)
+    return f"Piece #{ids[0]}" if ids else f"Offcut #{row_id}"
+
+
 def retire_pieces_for_row(db: Session, offcut_row_id: Optional[int], *, reason: str,
                           actor_id: Optional[UUID] = None) -> int:
     """Retire every still-available piece a pooled row was projecting, because that row is

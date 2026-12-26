@@ -893,6 +893,7 @@ def list_all_offcuts(
     from entities.offcuts import Offcut
 
     from core.inventory import holdScope
+    from core.inventory import offcutLedger as ledger
     require_role(["ceo"], current_user)
 
     stmt = (
@@ -911,6 +912,7 @@ def list_all_offcuts(
     # A provisional piece (provisional offcuts on) depends on an open sale window's uncut cut:
     # listed so the pool adds up, but read-only until that window closes (update/delete refuse).
     provisional = holdScope.describe_rows(db, [o for o, _, _ in results])
+    piece_ids = ledger.available_piece_ids(db, [o.offcutId for o, _, _ in results])
     return [
         model.OffcutAdminRow(
             offcutId=offcut.offcutId,
@@ -928,6 +930,7 @@ def list_all_offcuts(
             source_item_id=offcut.source_item_id,
             created_at=offcut.created_at,
             provisional=provisional.get(offcut.offcutId, []),
+            piece_ids=piece_ids.get(offcut.offcutId, []),
         )
         for offcut, product, variant in results
     ]
@@ -1059,6 +1062,7 @@ def update_offcut_admin(
         status=offcut.status,
         source_item_id=offcut.source_item_id,
         created_at=offcut.created_at,
+        piece_ids=ledger.available_piece_ids(db, [offcut.offcutId]).get(offcut.offcutId, []),
     )
 
 

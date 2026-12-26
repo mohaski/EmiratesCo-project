@@ -23,6 +23,21 @@ export const fmtMm = (n) => {
     return `${Math.round(num)}mm`;
 };
 
+// What a physical piece is called, on worksheets and screens alike: its own number, which it
+// keeps for life. The stock row's number (offcut_id) is no name for a piece - every piece of
+// one size shares it, and it is used again for other pieces - so it only stands in for cuts
+// recorded before pieces were numbered.
+export const pieceName = (pieceId, offcutId) => (pieceId ? `Piece #${pieceId}` : `Offcut #${offcutId}`);
+export const sourceName = (src) => pieceName(src.source_piece_id, src.offcut_id);
+
+// The pieces in one stock row, the one used first in front: "Piece #41, #57 +3".
+export const pieceNames = (pieceIds, offcutId, max = 3) => {
+    const ids = pieceIds || [];
+    if (!ids.length) return pieceName(null, offcutId);
+    const more = ids.length > max ? ` +${ids.length - max}` : '';
+    return `Piece ${ids.slice(0, max).map(id => `#${id}`).join(', ')}${more}`;
+};
+
 // Canonicalizes a sheet/offcut's own two dimensions so the longer side is
 // always presented as "width" — both in text ("1650 x 1022mm", never
 // "1022 x 1650mm" for the identical physical piece) and in a diagram (drawn

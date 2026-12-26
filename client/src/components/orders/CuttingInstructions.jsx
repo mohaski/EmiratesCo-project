@@ -4,7 +4,7 @@
 // Used by the printed worksheet (ReceiptPage) and the manager-facing order
 // review screen (OrderSummaryPage) — see cuttingInstructionFormat.js for the
 // shared formatters/themes that let one component serve both.
-import { RECEIPT_THEME, fmtLen, fmtMm, groupCuts, canonicalWH } from '../../utils/cuttingInstructionFormat';
+import { RECEIPT_THEME, fmtLen, fmtMm, groupCuts, canonicalWH, pieceName, sourceName } from '../../utils/cuttingInstructionFormat';
 
 // Shown when the offcut this event consumed was itself produced by an order
 // whose cutting hasn't been reported done yet — advisory only (see
@@ -36,6 +36,10 @@ const chipStyle = (theme, variant) => {
 };
 const CutChip = ({ variant, theme }) => <span style={chipStyle(theme, variant)}>{CHIP_LABEL[variant]}</span>;
 
+// The number a kept leftover goes by from now on: written on the piece, it is what the next
+// worksheet calls its source. `draft`: a preview's leftovers don't exist yet, nor do their numbers.
+const KeepNumber = ({ pieceId, draft }) => (pieceId && !draft ? <strong> &middot; {pieceName(pieceId)}</strong> : null);
+
 // One 1D (bar/profile) offcut_sources entry — {source, offcut_id, length_used, offcut_length, remainder_created, remainder_status}.
 // `superseded` marks an event a manager correction has fully reversed and
 // replaced with a separate new entry (see inventoryService.correct_profile_offcut_event) —
@@ -44,7 +48,7 @@ const CutChip = ({ variant, theme }) => <span style={chipStyle(theme, variant)}>
 // server/core/inventory/sourceNotice.py): where the material really comes from on the floor,
 // bars being cut in the order sales are confirmed. A sale confirmed before the one whose
 // leftover it was recorded against opens the bar itself: "New bar", and what is really left.
-const CuttingInstructionLine1D = ({ src, theme, renderActions }) => {
+const CuttingInstructionLine1D = ({ src, theme, renderActions, draft }) => {
     const phys = src.physical;
     const keep = phys ? phys.keep : src.remainder_created;
     const keepStatus = phys ? phys.keep_status : src.remainder_status;
@@ -57,7 +61,7 @@ const CuttingInstructionLine1D = ({ src, theme, renderActions }) => {
                         ? <>Source: New bar</>
                         : <>Source: {fmtLen(phys.length)} piece<span style={{ textTransform: 'none', fontWeight: theme.dimWeight, color: theme.dim }}>{phys.after_order_no ? ` (left after Order #${phys.after_order_no}'s cut)` : ''}</span></>)
                     : src.source === 'offcut'
-                        ? <>Source: Offcut #{src.offcut_id}<span style={{ textTransform: 'none', fontWeight: theme.dimWeight, color: theme.dim }}> ({fmtLen(src.offcut_length)} available)</span></>
+                        ? <>Source: {sourceName(src)}<span style={{ textTransform: 'none', fontWeight: theme.dimWeight, color: theme.dim }}> ({fmtLen(src.offcut_length)} available)</span></>
                         : <>Source: New bar</>
                 }
                 {src.superseded && <span style={{ textTransform: 'none', color: theme.dim, fontWeight: theme.dimWeight }}> — replaced</span>}
@@ -73,7 +77,9 @@ const CuttingInstructionLine1D = ({ src, theme, renderActions }) => {
             {keep > 0 && (
                 <div style={{ display: 'flex', alignItems: 'center', gap: '5px', marginTop: '2px' }}>
                     <CutChip variant={keepStatus === 'scrap' ? 'waste' : 'stock'} theme={theme} />
-                    <span style={{ color: theme.dim, fontWeight: theme.dimWeight }}>{fmtLen(keep)}</span>
+                    <span style={{ color: theme.dim, fontWeight: theme.dimWeight }}>
+                        {fmtLen(keep)}{keepStatus !== 'scrap' && !phys && <KeepNumber pieceId={src.remainder_piece_id} draft={draft} />}
+                    </span>
                 </div>
             )}
         </div>
@@ -166,7 +172,7 @@ const CutSketch = ({ src, theme }) => {
 // physical pieces (possibly in mixed orientations) cut from the same source in one
 // packing operation: {source, offcut_id, offcut_width, offcut_height,
 //  cuts: [{width, height, rotated}, ...], remainders_created: [{width, height, status}, ...]}
-const CuttingInstructionLine2D = ({ src, theme, renderActions }) => {
+const CuttingInstructionLine2D = ({ src, theme, renderActions, draft }) => {
     const groups = groupCuts(src.cuts);
     const { wide, narrow } = canonicalWH(src.offcut_width, src.offcut_height);
     return (
@@ -176,7 +182,7 @@ const CuttingInstructionLine2D = ({ src, theme, renderActions }) => {
                 <div style={{ display: 'flex', alignItems: 'baseline', gap: '0.5rem', justifyContent: 'space-between', flexWrap: 'wrap' }}>
                     <div>
                         <div style={{ fontSize: '8px', fontWeight: 700, letterSpacing: '0.05em', textTransform: 'uppercase', color: theme.label }}>
-                            {src.source === 'offcut' ? `Source: Offcut #${src.offcut_id}` : 'Source: New sheet'}
+                            {src.source === 'offcut' ? `Source: ${sourceName(src)}` : 'Source: New sheet'}
                         </div>
                         <strong style={{ color: theme.strong, fontSize: '11.5px' }}>{fmtMm(wide)} x {fmtMm(narrow)}</strong>
                     </div>
@@ -195,6 +201,7 @@ const CuttingInstructionLine2D = ({ src, theme, renderActions }) => {
                             <CutChip variant={r.status === 'scrap' ? 'waste' : 'stock'} theme={theme} />
                             <span style={{ color: theme.dim, fontWeight: theme.dimWeight }}>
                                 {fmtMm(r.width)} x {fmtMm(r.height)}
+                                {r.status !== 'scrap' && <KeepNumber pieceId={r.piece_id} draft={draft} />}
                             </span>
                         </div>
                     ))}
@@ -207,7 +214,8 @@ const CuttingInstructionLine2D = ({ src, theme, renderActions }) => {
 // `renderActions(event)` is an optional render prop invoked per event, both 1D
 // and 2D (e.g. for a manager "Correct" button) — only meaningful for owning
 // events with something left to correct (see each caller's own correctable check).
-export default function CuttingInstructions({ sources, theme = RECEIPT_THEME, renderActions }) {
+// `draft`: the sources are a preview, not saved cuts.
+export default function CuttingInstructions({ sources, theme = RECEIPT_THEME, renderActions, draft = false }) {
     if (!sources || sources.length === 0) return null;
     return (
         <div style={{ border: `1px dashed ${theme.border}`, padding: '5px 7px', margin: '5px 0 2px' }}>
@@ -217,8 +225,8 @@ export default function CuttingInstructions({ sources, theme = RECEIPT_THEME, re
             {sources.map((src, idx) => (
                 <div key={idx} style={idx > 0 ? { marginTop: '6px', paddingTop: '5px', borderTop: `1px dotted ${theme.border}` } : undefined}>
                     {'cuts' in src
-                        ? <CuttingInstructionLine2D src={src} theme={theme} renderActions={renderActions} />
-                        : <CuttingInstructionLine1D src={src} theme={theme} renderActions={renderActions} />}
+                        ? <CuttingInstructionLine2D src={src} theme={theme} renderActions={renderActions} draft={draft} />
+                        : <CuttingInstructionLine1D src={src} theme={theme} renderActions={renderActions} draft={draft} />}
                 </div>
             ))}
         </div>

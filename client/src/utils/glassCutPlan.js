@@ -8,6 +8,8 @@
 // layout (every cut runs edge to edge of the part it splits), so the cut order can be
 // worked out from the positions alone — same idea as glassOffcutService._split.
 
+import { pieceName } from './cuttingInstructionFormat.js';
+
 const EPS = 1; // mm
 export const r0 = (v) => Math.round(v);
 
@@ -215,14 +217,16 @@ export function pieceGroups(p) {
     return [...m.values()];
 }
 
+// Leftovers to keep carry their piece number: it goes on the glass, and the next worksheet
+// names its source by it.
 export function leftoverText(p) {
-    const list = (kind) => p.rems.filter(r => r.kind === kind).map(r => `${r0(r.w)}×${r0(r.h)}${r.unrecorded ? '*' : ''}`);
+    const list = (kind) => p.rems.filter(r => r.kind === kind).map(r => `${r0(r.w)}×${r0(r.h)}${r.unrecorded ? '*' : ''}${kind === 'keep' && r.pieceId ? ` #${r.pieceId}` : ''}`);
     const keep = list('keep'), waste = list('waste');
     return [keep.length ? `KEEP ${keep.join(', ')}` : '', waste.length ? `WASTE ${waste.join(', ')}` : ''].filter(Boolean).join(' · ');
 }
 
 export const sourceLabel = (p) => (p.source !== 'offcut' ? 'New sheet'
-    : p.dep ? `KEEP from ${p.dep.id}` : `Offcut #${p.offcutId}`);
+    : p.dep ? `KEEP from ${p.dep.id}` : pieceName(p.sourcePieceId, p.offcutId));
 
 // 1,2,3,4 -> "1–4"; anything else listed.
 export const numRange = (nums) => {

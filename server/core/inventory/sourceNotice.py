@@ -29,6 +29,11 @@ cutting queue), on a copy of its details:
 2. The `pending_source_notice` (a piece produced by a sale whose cut isn't reported yet):
    kept, with that sale's current receipt number, while it still applies; dropped once that
    cut is reported, and whenever (1) has replaced the source.
+
+(1) runs only while provisional offcuts are switched on. With them off a leftover can't be sold
+before its bar is paid for, so the record already names the piece the cutter should pick up.
+Confirmation order still differed from it now and then (a sale held open for a while), and the
+sheet then named a bar or a length that wasn't on the rack: 17 of 1,650 bar cuts.
 """
 import copy
 from typing import Optional
@@ -152,6 +157,9 @@ def live_details(db: Optional[Session], details, order=None, item_id: Optional[i
             isinstance(s, dict) and (s.get("source_piece_id") or s.get("pending_source_notice") or "physical" in s)
             for l in lines if isinstance(l, dict) for s in (l.get("offcut_sources") or [])):
         return details
+    from core.inventory.holdScope import provisional_enabled
+
+    provisional = provisional_enabled(db)
     out = copy.deepcopy(details)
     for li, line in enumerate(out["lineItems"]):
         if not isinstance(line, dict):
@@ -160,7 +168,7 @@ def live_details(db: Optional[Session], details, order=None, item_id: Optional[i
             if not isinstance(src, dict):
                 continue
             src.pop("physical", None)  # only ever worked out here; never trust a stored one
-            physical = _physical_1d(db, order, item_id, (li, si), src)
+            physical = _physical_1d(db, order, item_id, (li, si), src) if provisional else None
             if physical is not None:
                 src["physical"] = physical
                 src.pop("pending_source_notice", None)
