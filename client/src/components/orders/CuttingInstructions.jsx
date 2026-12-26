@@ -15,7 +15,7 @@ import { RECEIPT_THEME, fmtLen, fmtMm, groupCuts, canonicalWH, pieceName, source
 // Kept current by the server (core/inventory/sourceNotice.py): it disappears once that order's
 // cut is reported, and whenever the cut's physical source (below) replaces the recorded one.
 const PendingSourceNotice = ({ notice, theme }) => (
-    <div style={{ fontSize: '9.5px', fontWeight: 700, color: theme.border, border: `1px solid ${theme.border}`, borderRadius: '3px', padding: '2px 5px', margin: '3px 0' }}>
+    <div style={{ fontSize: '9.5px', fontWeight: 700, color: theme.warn, border: `1px solid ${theme.warn}`, borderRadius: '3px', padding: '2px 5px', margin: '3px 0' }}>
         ⚠ Depends on an offcut from Order #{notice.order_no ?? notice.order_id}
         {notice.customer_name ? ` (${notice.customer_name})` : ''}.
     </div>

@@ -86,12 +86,34 @@ def get_cutting_queue(
     db: Session = Depends(get_session),
     current_user = Depends(get_current_user),
 ):
-    """Orders with at least one item still awaiting a cutting report, for the
-    order-level cutting-queue batch-report screen. CEO doesn't work the cutting
-    floor — kept out of this queue (unlike the shared per-item/per-order
+    """Orders with at least one item still awaiting a cutting report, newest first, for the
+    cutting-queue screen. CEO doesn't work the cutting floor — kept out of this queue (unlike the shared per-item/per-order
     mark-done endpoints below, still used from OrderSummaryPage)."""
     require_role(["manager", "cashier", "admin"], current_user)
     return orderService.get_pending_cutting_orders(db, current_user, skip, limit)
+
+
+@router.get("/cutting-queue/count", response_model=model.CuttingQueueCount)
+def get_cutting_queue_count(
+    db: Session = Depends(get_session),
+    current_user = Depends(get_current_user),
+):
+    """For the number on the Cutting Queue tab, without loading the queue."""
+    require_role(["manager", "cashier", "admin"], current_user)
+    return orderService.count_pending_cutting_orders(db, current_user)
+
+
+@router.put("/cutting-queue/clear-old", response_model=model.MarkCuttingDoneResponse)
+async def clear_old_cutting(
+    body: model.MarkCuttingDoneRequest,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_session),
+    current_user = Depends(get_current_user),
+):
+    """Take old items off the queue WITHOUT recording them as cut (manager/admin)."""
+    result = orderService.clear_old_cutting_items(body.item_ids, db, current_user)
+    background_tasks.add_task(manager.broadcast, "cutting_status_updated")
+    return model.MarkCuttingDoneResponse(updated=result["updated"])
 
 
 @router.put("/cutting-queue/mark-done", response_model=model.MarkCuttingDoneResponse)
@@ -115,10 +137,8 @@ async def mark_orders_cutting_done(
     db: Session = Depends(get_session),
     current_user = Depends(get_current_user),
 ):
-    """Order-queue batch-report: mark every still-pending item across the given
-    orders as cut, and each of those orders as completed — used by the
-    cutting-queue page (multi-select of whole orders). CEO kept out, same as
-    the queue's GET above."""
+    """Report the given orders' pending items (or only `item_ids`) as cut — used by the
+    cutting-queue page. CEO kept out, same as the queue's GET above."""
     require_role(["manager", "cashier", "admin"], current_user)
     result = orderService.mark_cutting_complete_for_orders_batch(body.order_ids, db, current_user, item_ids=body.item_ids)
     background_tasks.add_task(manager.broadcast, "cutting_status_updated")

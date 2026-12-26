@@ -492,6 +492,14 @@ export default function ReceiptPage() {
 
                                 <Rule dashed={false} style={{ marginTop: '14px' }} />
 
+                                {/* The cutter's only way to say so: whoever reports the cut (Cutting Queue)
+                                    reads it off the paper. */}
+                                {bucket !== 'accessory' && (
+                                    <div style={{ marginTop: '10px', fontSize: '10px', color: '#000', fontWeight: 700 }}>
+                                        Different piece used? No. and size:
+                                        <div style={{ borderBottom: '1px solid #000', height: '18px' }} />
+                                    </div>
+                                )}
                                 <div style={{ marginTop: '10px' }}>
                                     <div style={{ borderBottom: '1px solid #000', height: '16px' }} />
                                     <div style={{ fontSize: '9px', color: '#000', fontWeight: 700, margin: '2px 0 8px' }}>CUT BY &middot; DATE</div>

@@ -269,24 +269,31 @@ class MarkCuttingDoneRequest(BaseModel):
 class MarkCuttingDoneResponse(BaseModel):
     updated: List[int]
 
+class CuttingQueueCount(BaseModel):
+    """Orders waiting for a cutting report. `old`: too old to ask the cutter about."""
+    recent: int
+    old: int
+
 class PendingCuttingItem(BaseModel):
     """One still-pending item within a PendingCuttingOrder row."""
     itemId: int
+    productId: Optional[int] = None
+    variantId: Optional[int] = None
     productName: str
     details: Optional[Dict[str, Any]] = None
 
 class PendingCuttingOrder(BaseModel):
-    """One row on the cutting queue — a whole order carrying 1+ items still
-    awaiting a cutting report. The queue is checked off order-by-order, not
-    item-by-item (see mark_cutting_complete_for_orders_batch)."""
+    """One row on the cutting queue — an order with the items of it still
+    awaiting a cutting report."""
     orderId: int
     orderNo: Optional[int] = None
     customerName: Optional[str] = None
+    createdAt: Optional[str] = None
+    old: bool = False  # orderService._cut_queue_cutoff: may be cleared unconfirmed
     items: List[PendingCuttingItem] = []
 
 class MarkOrdersCuttingDoneRequest(BaseModel):
-    """Order-queue batch report: mark every still-pending item across the given
-    orders as cut, and each order itself as completed."""
+    """Cutting-queue report: the given orders' pending items (or only `item_ids`) are cut."""
     order_ids: List[int]
     # The items the queue was showing. When given, only these are marked — an item added to
     # an order (by an edit on another device) after the queue loaded stays pending. Optional

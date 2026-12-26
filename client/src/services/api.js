@@ -224,23 +224,28 @@ export const OrderService = {
         const response = await api.put('/orders/cutting-queue/mark-done', { item_ids: itemIds });
         return response.data;
     },
-    /** Marks every still-pending item on one order as cut, and the order itself
-     * as completed, in one call. */
+    /** Marks every still-pending item on one order as cut. */
     markOrderCuttingDone: async (orderId) => {
         const response = await api.put(`/orders/${orderId}/mark-cutting-done`);
         return response.data;
     },
-    /** Order-queue batch report: marks every still-pending item across the given
-     * orders as cut, and each order as completed. Used by the cutting-queue
-     * multi-select page (whole orders, not individual items). */
+    /** Cutting-queue report: these orders' pending items are cut - or only `itemIds`, as an
+     * order can be half cut. */
     markOrdersCuttingDone: async (orderIds, itemIds = null) => {
-        // itemIds: the items the queue showed — anything added since stays pending.
         const response = await api.put('/orders/cutting-queue/mark-orders-done', { order_ids: orderIds, item_ids: itemIds });
         return response.data;
     },
-    /** Orders with at least one item still awaiting a cutting report, for the
-     * order-level cutting-queue page. */
-    // Oldest-first too — the cap must not hide the newest jobs.
+    /** Takes items of orders over a week old off the queue WITHOUT recording them as cut. */
+    clearOldCutting: async (itemIds) => {
+        const response = await api.put('/orders/cutting-queue/clear-old', { item_ids: itemIds });
+        return response.data;
+    },
+    /** { recent, old }: how many orders await a cutting report. */
+    getCuttingQueueCount: async () => {
+        const response = await api.get('/orders/cutting-queue/count');
+        return response.data;
+    },
+    /** Orders with at least one item still awaiting a cutting report, newest first. */
     getCuttingQueue: async (skip = 0, limit = 500) => {
         const response = await api.get(`/orders/cutting-queue?skip=${skip}&limit=${limit}`);
         return response.data;

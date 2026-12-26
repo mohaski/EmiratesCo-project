@@ -2161,46 +2161,78 @@ def preview_profile_offcut_correction(order_id: int, body, db: Session, current_
         db.rollback()  # dry run only — never persist
 
 
-@stock_operation(OP_CUTTING_REPORT, order_arg=None)
+CLEARED_UNCONFIRMED = "Taken off the cutting queue without confirming the cut"
+
+
+def _cut_queue_cutoff():
+    """Orders placed before this are "old" on the cutting queue: past cancelling, and past
+    anybody remembering how their cuts went."""
+    return nairobi_now() - CANCEL_WINDOW
+
+
+def _close_cutting_items(db: Session, items: list, current_user, *, confirmed: bool = True) -> list:
+    """Take these items off the cutting queue (no commit). One operation per order, so each
+    order's own history says who reported it and when.
+
+    confirmed: somebody says the cuts were made. Without it nobody can say any more: the items
+    leave the queue with cutting_completed_at still empty, which a later edit or cancel reads as
+    "unknown" and asks about (reversalPlan.default_physical_state) - never as a reported cut."""
+    by_order: dict = {}
+    for item in items:
+        by_order.setdefault(item.order_id, []).append(item)
+    now = nairobi_now()
+    closed = []
+    for order_id, group in by_order.items():
+        with operation(db, OP_CUTTING_REPORT, actor=current_user, order_id=order_id,
+                       notes=None if confirmed else CLEARED_UNCONFIRMED):
+            for item in group:
+                item.cutting_completed = True
+                item.cutting_completed_at = now if confirmed else None
+                db.add(item)
+                closed.append(item.item_id)
+            db.flush()  # journaled under this order's operation
+    return closed
+
+
+def _awaiting_cut() -> tuple:
+    """WHERE clauses (OrderItem joined to Order): items waiting for a cutting report. Not a
+    cancelled order's (that is not cut work any more), nor an open sale window's (nothing is
+    cut before it is paid for)."""
+    return (Order.orderId == OrderItem.order_id, OrderItem.cutting_completed == False,  # noqa: E712
+            Order.status != "cancelled", visible_orders())
+
+
 def mark_cutting_complete_batch(item_ids: list, db: Session, current_user) -> dict:
     """
-    Batch "report finished" action: floor staff don't report each finished cut
-    immediately — someone periodically reports a batch of already-finished
-    items at once. Flips cutting_completed=True/cutting_completed_at=now() for
-    every id in item_ids that's currently pending; silently skips ids that are
-    already done or don't exist — this reports what's done, it isn't a strict
-    per-id transaction.
+    Report these items as cut: cutting_completed=True/cutting_completed_at=now() for every id
+    that is currently pending; silently skips ids that are already done or don't exist - this
+    reports what's done, it isn't a strict per-id transaction.
     """
     require_role(["manager", "cashier", "ceo", "admin"], current_user)
-
-    # Items of a cancelled order are not cut work any more.
-    items = db.exec(
-        select(OrderItem).join(Order, Order.orderId == OrderItem.order_id)
-        .where(OrderItem.item_id.in_(item_ids), OrderItem.cutting_completed == False,  # noqa: E712
-               Order.status != "cancelled", visible_orders())
-    ).all()
-    now = nairobi_now()
-    updated = []
-    for item in items:
-        item.cutting_completed = True
-        item.cutting_completed_at = now
-        db.add(item)
-        updated.append(item.item_id)
-
+    items = db.exec(select(OrderItem).where(*_awaiting_cut(), OrderItem.item_id.in_(item_ids))).all()
+    updated = _close_cutting_items(db, items, current_user)
     db.commit()
     return {"updated": updated}
 
 
-@stock_operation(OP_CUTTING_REPORT, order_arg=None)
+def clear_old_cutting_items(item_ids: list, db: Session, current_user) -> dict:
+    """Empty the queue of old orders nobody can confirm any more, without claiming they were cut
+    (see _close_cutting_items). A newer order's items are skipped: those can still be checked
+    with the cutter."""
+    require_role(["manager", "admin"], current_user)
+    items = db.exec(select(OrderItem).where(
+        *_awaiting_cut(), OrderItem.item_id.in_(item_ids), Order.created_at < _cut_queue_cutoff())).all()
+    cleared = _close_cutting_items(db, items, current_user, confirmed=False)
+    db.commit()
+    return {"updated": cleared}
+
+
 def mark_cutting_complete_for_orders_batch(order_ids: list, db: Session, current_user, item_ids: list | None = None) -> dict:
     """
-    Order-queue batch action: the queue is checked off a whole order at a time,
-    not one item at a time — floor staff confirm an entire order's cutting is
-    done, so every still-pending item across the given orders is flipped
-    cutting_completed=True/cutting_completed_at=now() (offcuts sourced from them
-    stop carrying a pending_source_notice — see glassOffcutService._apply_candidate,
-    which keys off OrderItem.cutting_completed directly). Silently skips order ids
-    that don't exist.
+    Cutting-queue action: report the still-pending items of these orders as cut - all of them,
+    or only `item_ids` (an order can be half cut). Offcuts sourced from them stop carrying a
+    pending_source_notice (glassOffcutService._apply_candidate keys off
+    OrderItem.cutting_completed directly). Silently skips order ids that don't exist.
 
     Deliberately does NOT touch Order.status. It used to also set status="completed",
     which conflated two different facts — "the metal has been cut" and "this sale is
@@ -2217,20 +2249,11 @@ def mark_cutting_complete_for_orders_batch(order_ids: list, db: Session, current
     # flagging its items "cut" would mislead any later reversal.
     orders = db.exec(select(Order).where(Order.orderId.in_(order_ids), Order.status != "cancelled", visible_orders())).all()
     shown = set(item_ids) if item_ids is not None else None
-    now = nairobi_now()
-    updated_items = []
-    updated_orders = []  # orders processed — their workflow status is left untouched
-    for order in orders:
-        for item in order.orderItems:
-            if not item.cutting_completed and (shown is None or item.item_id in shown):
-                item.cutting_completed = True
-                item.cutting_completed_at = now
-                db.add(item)
-                updated_items.append(item.item_id)
-        updated_orders.append(order.orderId)
-
+    items = [i for o in orders for i in o.orderItems
+             if not i.cutting_completed and (shown is None or i.item_id in shown)]
+    updated_items = _close_cutting_items(db, items, current_user)
     db.commit()
-    return {"updated_orders": updated_orders, "updated_items": updated_items}
+    return {"updated_orders": [o.orderId for o in orders], "updated_items": updated_items}
 
 
 def mark_cutting_complete_for_order(order_id: int, db: Session, current_user) -> dict:
@@ -2243,39 +2266,46 @@ def mark_cutting_complete_for_order(order_id: int, db: Session, current_user) ->
 
 def get_pending_cutting_orders(db: Session, current_user, skip: int = 0, limit: int = 100) -> list:
     """
-    Orders with at least one item still awaiting a cutting report — the queue is
-    checked off a whole order at a time (see mark_cutting_complete_for_orders_batch),
-    so each row here is one order carrying every one of its still-pending items
-    (id/product name/lineItems needed to render CuttingInstructions), not one row
-    per item.
+    Orders with at least one item still awaiting a cutting report, newest first: today's cuts
+    are the ones being reported, and `limit` must never hide them behind an old backlog. Each
+    row is one order with every one of its still-pending items (what CuttingInstructions and
+    the correction screens need), not one row per item. `old`: see _cut_queue_cutoff.
     """
     require_role(["manager", "cashier", "ceo", "admin"], current_user)
 
-    stmt = (
-        select(Order)
-        .join(OrderItem, OrderItem.order_id == Order.orderId)
-        # visible_orders(): an open sale window is not cut before it is paid for.
-        .where(OrderItem.cutting_completed == False, Order.status != "cancelled", visible_orders())  # noqa: E712
-        .distinct()
-        .order_by(Order.created_at.asc())
-        .offset(skip).limit(limit)
-    )
+    stmt = (select(Order).where(*_awaiting_cut()).distinct()
+            .order_by(Order.created_at.desc(), Order.orderId.desc())
+            .offset(skip).limit(limit))
     # Each order's items and their products in two queries, not one per order and per item.
     orders = db.exec(stmt.options(selectinload(Order.orderItems).selectinload(OrderItem.product))).all()
     from core.inventory.sourceNotice import live_details
+    cutoff = _cut_queue_cutoff()
     results = []
     for order in orders:
-        pending_items = [oi for oi in order.orderItems if not oi.cutting_completed]
+        pending_items = sorted((oi for oi in order.orderItems if not oi.cutting_completed),
+                               key=lambda oi: (oi.position, oi.item_id))
         results.append({
             "orderId": order.orderId,
             "orderNo": order.order_no,
             "customerName": order.customer_name,
+            "createdAt": order.created_at.isoformat() if order.created_at else None,
+            "old": bool(order.created_at and order.created_at < cutoff),
             "items": [
-                {"itemId": oi.item_id, "productName": oi.product.name, "details": live_details(db, oi.details, order, oi.item_id)}
+                {"itemId": oi.item_id, "productId": oi.product_id, "variantId": oi.variant_id,
+                 "productName": oi.product.name, "details": live_details(db, oi.details, order, oi.item_id)}
                 for oi in pending_items
             ],
         })
     return results
+
+
+def count_pending_cutting_orders(db: Session, current_user) -> dict:
+    """How many orders wait for a cutting report: `recent` ones, and `old` ones (see above)."""
+    require_role(["manager", "cashier", "ceo", "admin"], current_user)
+    dates = db.exec(select(Order.orderId, Order.created_at).where(*_awaiting_cut()).distinct()).all()
+    cutoff = _cut_queue_cutoff()
+    old = sum(1 for _, created in dates if created and created < cutoff)
+    return {"recent": len(dates) - old, "old": old}
 
 
 ORDER_ENTITY_TYPES = {"order", "order_undo", "offcut_correction", "profile_offcut_correction",
