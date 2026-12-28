@@ -67,6 +67,8 @@ class OrderResponse(BaseModel):
     items: List["OrderItemResponse"] = []
     # Latest change to the order (a stock operation id, or "none"); see OrderEditRequest.
     version: Optional[str] = None
+    # When a worksheet printed at the sale went out of date, while cuts are still to be made.
+    worksheetChangedAt: Optional[str] = None
 
 class OrderUpdateRequest(BaseModel):
     amountPaid: Optional[float] = None
@@ -289,7 +291,9 @@ class PendingCuttingOrder(BaseModel):
     orderNo: Optional[int] = None
     customerName: Optional[str] = None
     createdAt: Optional[str] = None
+    waitingSince: Optional[str] = None  # later than createdAt when an edit gave it a new cut
     old: bool = False  # orderService._cut_queue_cutoff: may be cleared unconfirmed
+    worksheetChangedAt: Optional[str] = None  # as on OrderResponse
     items: List[PendingCuttingItem] = []
 
 class MarkOrdersCuttingDoneRequest(BaseModel):
@@ -338,12 +342,17 @@ class LaterCut(BaseModel):
     """A cut a LATER order made from the same bar/sheet as a line being reversed. The
     operator is asked whether it has been made too: it decides the cutting instruction for
     what comes back, and a "yes" marks that order's item as cut."""
-    item_id: int
+    item_id: Optional[int] = None   # None: made by an early correction that didn't record its item
     order_id: Optional[int] = None
+    order_no: Optional[int] = None  # the number people know the order by
+    in_window: bool = False         # an open sale: not cut before it is paid for
     customer_name: Optional[str] = None
     product_name: Optional[str] = None
     cut: Optional[str] = None
     default_state: str
+    # When that order's cut was reported. "Not cut" then needs `reportsWrong` in the answer.
+    reported_at: Optional[str] = None
+    not_cut_refused: Optional[str] = None  # as on ReversalPlanLine
     piece_id: Optional[int] = None
 
 
@@ -379,6 +388,7 @@ class ReversalPlanLine(BaseModel):
     later_cuts: List[LaterCut] = []
     # What comes back for each answer, in pieces - e.g. {"not_cut": ["13.00 (6.00 + 7.00)"]}.
     returns: Dict[str, List[str]] = {}
+    reported_at: Optional[str] = None  # when this item's own cutting was reported
     # Set when "not cut" can't be the answer: a correction already recorded the cut as made.
     not_cut_refused: Optional[str] = None
     # Correction screen only: what was answered for this line originally.

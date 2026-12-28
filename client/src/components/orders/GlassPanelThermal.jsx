@@ -2,7 +2,7 @@
 // steps by stage, the pieces to tick off (numbered as on the drawing) and the leftovers.
 // Replaces the old 92px sketch for glass (CuttingInstructions still serves bars).
 import GlassPanelDiagram from './GlassPanelDiagram';
-import { StageBadge, TickBox, PendingNotice } from './GlassSheetBits';
+import { StageBadge, TickBox, PendingNotice, WholeSheetNote } from './GlassSheetBits';
 import { THERMAL_LOOK } from '../../utils/glassSheetLook';
 import { r0, stepText, pieceGroups, numRange, sourceLabel } from '../../utils/glassCutPlan';
 import { pieceName } from '../../utils/cuttingInstructionFormat';
@@ -37,6 +37,7 @@ export default function GlassPanelThermal({ panel: p, total }) {
                 </div>
             )}
             {p.pendingNotice && <PendingNotice notice={p.pendingNotice} />}
+            {p.whole && <WholeSheetNote physical={p.whole} w={p.W} h={p.H} fontSize={10} />}
 
             {p.positioned ? (
                 <div style={{ margin: '4px 0 2px' }}>

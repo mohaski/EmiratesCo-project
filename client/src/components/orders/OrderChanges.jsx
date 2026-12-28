@@ -179,7 +179,7 @@ export function CorrectDialog({ op, onClose, onDone }) {
             const seed = {};
             lines.forEach(l => {
                 const prev = l.previous_answer || {};
-                if (prev.physicalState) seed[l.line_ref] = { physicalState: prev.physicalState, resolution: prev.resolution, laterCuts: prev.laterCuts || {} };
+                if (prev.physicalState) seed[l.line_ref] = { physicalState: prev.physicalState, resolution: prev.resolution, laterCuts: prev.laterCuts || {}, reportsWrong: prev.reportsWrong || [] };
             });
             setAnswers(seed);
             setPlan({ ...p, lines });

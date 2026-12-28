@@ -15,6 +15,7 @@ import { BUCKET_ORDER, BUCKET_META, bucketOf } from '../utils/receiptCategories'
 import { getProfileColorHex, getContrastText, getCategoryAccent, tileGradient, hexToRgba } from '../utils/colors';
 import { extractErrorMessage } from '../utils/toast';
 import { parseServerDate } from '../utils/dates';
+import { worksheetChange } from '../utils/cuttingInstructionFormat';
 
 const STATUS_COLORS = {
     pending:   { bg: 'rgba(148,163,184,0.12)', border: 'rgba(148,163,184,0.25)', text: '#cbd5e1' },
@@ -309,6 +310,7 @@ export default function OrderSummaryPage() {
     // This page used to hide both buttons once anything was cut — a copy of a backend guard
     // that has since been removed, which left orders with cut material stuck.
     const anyItemPending = order.items?.some(i => i.cuttingCompleted === false) || false;
+    const changed = !isCancelled && worksheetChange(order);
     // A completed order is finished business: the backend refuses to edit it (update_order),
     // though it can still be cancelled inside the window, same as cancel_order_with_pin.
     const isCompleted = order.status === 'completed';
@@ -405,6 +407,12 @@ export default function OrderSummaryPage() {
                     borderRadius: '1.25rem', padding: '0.5rem clamp(1rem, 4vw, 1.5rem)',
                     minWidth: 0,
                 }}>
+                    {changed && (
+                        <div data-testid="worksheet-changed" style={{
+                            margin: '0.75rem 0 0', padding: '0.625rem 0.875rem', borderRadius: '0.875rem', lineHeight: 1.5,
+                            background: 'rgba(245,158,11,0.1)', border: '1px solid rgba(245,158,11,0.3)', color: '#fbbf24', fontSize: '0.8rem', fontWeight: 600,
+                        }}>{changed} If it was printed before that, print it again and throw the old one away.</div>
+                    )}
                     <h3 style={{ fontSize: '0.68rem', fontWeight: 700, color: '#475569', letterSpacing: '0.1em', textTransform: 'uppercase', margin: '1rem 0 0' }}>
                         Items ({items.length})
                     </h3>

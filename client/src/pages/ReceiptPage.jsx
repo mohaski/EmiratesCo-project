@@ -6,7 +6,7 @@ import CuttingInstructions from '../components/orders/CuttingInstructions';
 import GlassPanelThermal from '../components/orders/GlassPanelThermal';
 import GlassCuttingSheet from '../components/orders/GlassCuttingSheet';
 import PrinterSetupModal from '../components/orders/PrinterSetupModal';
-import { groupJointGlassSources } from '../utils/cuttingInstructionFormat';
+import { groupJointGlassSources, worksheetChange } from '../utils/cuttingInstructionFormat';
 import { buildGlassPlan, paginateGlassSheet } from '../utils/glassCutPlan';
 import { printTapesViaQZ, printA4PagesViaQZ } from '../utils/qzPrint';
 import { loadPrinterSettings } from '../utils/printerSettings';
@@ -124,6 +124,9 @@ export default function ReceiptPage() {
         number: orderNo ?? orderDetail?.orderNo ?? orderId,
         date: new Date().toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }),
     }), [orderId, orderNo, orderDetail?.orderNo]);
+
+    // An edit, or a reprint after this order or one it shares a bar or sheet with was changed.
+    const replacesEarlier = mode === 'edit' || !!worksheetChange(orderDetail);
 
     // Merge the pre-submit cart snapshot (names, categories, display breakdown) with the
     // authoritative post-submit order (offcut_sources), matched positionally — one OrderItem
@@ -474,6 +477,11 @@ export default function ReceiptPage() {
                                 <div style={{ textAlign: 'center' }}>
                                     <div style={{ fontSize: '12px', fontWeight: 700, textTransform: 'uppercase' }}>{meta.label} Worksheet</div>
                                     <div style={{ fontSize: '9.5px', color: '#000', fontWeight: 700, marginTop: '1px' }}>Sheet {sheetIdx + 1} of {visibleBuckets.length}</div>
+                                    {replacesEarlier && (
+                                        <div data-testid="replaces-earlier" style={{ fontSize: '10px', fontWeight: 700, border: '1.5px solid #000', padding: '2px 5px', marginTop: '4px' }}>
+                                            CHANGED &mdash; replaces the worksheet printed before
+                                        </div>
+                                    )}
                                 </div>
 
                                 <Rule />
@@ -533,7 +541,7 @@ export default function ReceiptPage() {
                             orderNo={receiptMeta.number}
                             date={receiptMeta.date}
                             customerName={customer?.name || 'Walk-in Customer'}
-                            isUpdate={mode === 'edit'}
+                            replacesEarlier={replacesEarlier}
                             pageRef={setPageRef}
                             scale={a4Scale}
                         />

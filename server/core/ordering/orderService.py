@@ -92,6 +92,7 @@ def _order_to_response(order: Order) -> model.OrderResponse:
 
     amount_paid = order.amountPayed or 0
     balance = order.balance or 0
+    pending = [i for i in order.orderItems if not i.cutting_completed]
 
     return model.OrderResponse(
         orderId=order.orderId,
@@ -115,6 +116,7 @@ def _order_to_response(order: Order) -> model.OrderResponse:
         total=order.total or 0,
         source_invoice_id=order.source_invoice_id,
         version=_order_version_of(order),
+        worksheetChangedAt=_worksheet_changed(_later_changes(db, [i.item_id for i in pending]), pending) if db and pending else None,
         items=[
             model.OrderItemResponse(
                 itemId=item.item_id,
@@ -2165,9 +2167,50 @@ CLEARED_UNCONFIRMED = "Taken off the cutting queue without confirming the cut"
 
 
 def _cut_queue_cutoff():
-    """Orders placed before this are "old" on the cutting queue: past cancelling, and past
-    anybody remembering how their cuts went."""
+    """Cuts waiting since before this are "old" on the cutting queue: past cancelling, and past
+    anybody remembering how they went."""
     return nairobi_now() - CANCEL_WINDOW
+
+
+def _later_changes(db: Session, item_ids) -> dict:
+    """{item_id: (waiting, worksheet)} for these order items, as far as something after their
+    sale changed them - an edit, a correction, an undo, of this order or of one it shares a bar
+    with. `waiting`: when the item last went (back) on the cutting queue. `worksheet`: when what
+    its worksheet says last changed. None where that didn't happen."""
+    from entities.opJournal import OP_SALE, WINDOW_KINDS, JournalEntry, StockOperation
+
+    if not item_ids:
+        return {}
+    out: dict = {}
+    for row_pk, action, after, at in db.exec(
+            select(JournalEntry.row_pk, JournalEntry.action, JournalEntry.after, StockOperation.created_at)
+            .join(StockOperation, StockOperation.op_id == JournalEntry.op_id)
+            .where(JournalEntry.table_name == "orderitems", JournalEntry.action != "delete",
+                   JournalEntry.row_pk.in_([str(i) for i in item_ids]),
+                   StockOperation.kind.notin_((OP_SALE, *WINDOW_KINDS)))
+            .order_by(JournalEntry.id)).all():
+        waiting, worksheet = out.get(int(row_pk), (None, None))
+        if (after or {}).get("cutting_completed") is False:
+            waiting = at
+        if action == "insert" or "details" in (after or {}):
+            worksheet = at
+        out[int(row_pk)] = (waiting, worksheet)
+    return out
+
+
+def _waiting_orders(db: Session) -> list:
+    """(waiting since, order id, old) of every order on the cutting queue, newest first. An order
+    waits since it was placed, or since an edit gave it something new to cut: a re-cut order is
+    today's work however old the order is."""
+    rows = db.exec(select(Order.orderId, Order.created_at, OrderItem.item_id).where(*_awaiting_cut())).all()
+    changes = _later_changes(db, [item_id for _, _, item_id in rows])
+    since: dict = {}
+    for order_id, created_at, item_id in rows:
+        moments = [t for t in (since.get(order_id), created_at, changes.get(item_id, (None,))[0]) if t]
+        since[order_id] = max(moments) if moments else None
+    cutoff = _cut_queue_cutoff()
+    out = [(at, order_id, bool(at and at < cutoff)) for order_id, at in since.items()]
+    return sorted(out, key=lambda r: (r[0] or datetime.min, r[1]), reverse=True)
 
 
 def _close_cutting_items(db: Session, items: list, current_user, *, confirmed: bool = True) -> list:
@@ -2217,11 +2260,12 @@ def mark_cutting_complete_batch(item_ids: list, db: Session, current_user) -> di
 
 def clear_old_cutting_items(item_ids: list, db: Session, current_user) -> dict:
     """Empty the queue of old orders nobody can confirm any more, without claiming they were cut
-    (see _close_cutting_items). A newer order's items are skipped: those can still be checked
-    with the cutter."""
+    (see _close_cutting_items). The items of an order that is newer, or was re-cut since, are
+    skipped: those can still be checked with the cutter."""
     require_role(["manager", "admin"], current_user)
+    old = {order_id for _, order_id, is_old in _waiting_orders(db) if is_old}
     items = db.exec(select(OrderItem).where(
-        *_awaiting_cut(), OrderItem.item_id.in_(item_ids), Order.created_at < _cut_queue_cutoff())).all()
+        *_awaiting_cut(), OrderItem.item_id.in_(item_ids), OrderItem.order_id.in_(old))).all()
     cleared = _close_cutting_items(db, items, current_user, confirmed=False)
     db.commit()
     return {"updated": cleared}
@@ -2266,46 +2310,52 @@ def mark_cutting_complete_for_order(order_id: int, db: Session, current_user) ->
 
 def get_pending_cutting_orders(db: Session, current_user, skip: int = 0, limit: int = 100) -> list:
     """
-    Orders with at least one item still awaiting a cutting report, newest first: today's cuts
-    are the ones being reported, and `limit` must never hide them behind an old backlog. Each
-    row is one order with every one of its still-pending items (what CuttingInstructions and
-    the correction screens need), not one row per item. `old`: see _cut_queue_cutoff.
+    Orders with at least one item still awaiting a cutting report, newest first (_waiting_orders):
+    today's cuts are the ones being reported, and `limit` must never hide them behind an old
+    backlog. Each row is one order with every one of its still-pending items (what
+    CuttingInstructions and the correction screens need), not one row per item. `old`: see
+    _cut_queue_cutoff.
     """
     require_role(["manager", "cashier", "ceo", "admin"], current_user)
+    from core.inventory.sourceNotice import live_details, preload_pieces
 
-    stmt = (select(Order).where(*_awaiting_cut()).distinct()
-            .order_by(Order.created_at.desc(), Order.orderId.desc())
-            .offset(skip).limit(limit))
+    page = _waiting_orders(db)[skip:skip + limit]
     # Each order's items and their products in two queries, not one per order and per item.
-    orders = db.exec(stmt.options(selectinload(Order.orderItems).selectinload(OrderItem.product))).all()
-    from core.inventory.sourceNotice import live_details
-    cutoff = _cut_queue_cutoff()
-    results = []
-    for order in orders:
-        pending_items = sorted((oi for oi in order.orderItems if not oi.cutting_completed),
-                               key=lambda oi: (oi.position, oi.item_id))
-        results.append({
-            "orderId": order.orderId,
-            "orderNo": order.order_no,
-            "customerName": order.customer_name,
-            "createdAt": order.created_at.isoformat() if order.created_at else None,
-            "old": bool(order.created_at and order.created_at < cutoff),
-            "items": [
-                {"itemId": oi.item_id, "productId": oi.product_id, "variantId": oi.variant_id,
-                 "productName": oi.product.name, "details": live_details(db, oi.details, order, oi.item_id)}
-                for oi in pending_items
-            ],
-        })
-    return results
+    orders = {o.orderId: o for o in db.exec(
+        select(Order).where(Order.orderId.in_([order_id for _, order_id, _ in page]))
+        .options(selectinload(Order.orderItems).selectinload(OrderItem.product))).all()}
+    pending = {order_id: sorted((oi for oi in o.orderItems if not oi.cutting_completed),
+                                key=lambda oi: (oi.position, oi.item_id)) for order_id, o in orders.items()}
+    changes = _later_changes(db, [oi.item_id for items in pending.values() for oi in items])
+    held = preload_pieces(db, [oi.details for items in pending.values() for oi in items])  # noqa: F841
+    return [{
+        "orderId": order_id,
+        "orderNo": orders[order_id].order_no,
+        "customerName": orders[order_id].customer_name,
+        "createdAt": orders[order_id].created_at.isoformat() if orders[order_id].created_at else None,
+        "waitingSince": since.isoformat() if since else None,
+        "old": old,
+        "worksheetChangedAt": _worksheet_changed(changes, pending[order_id]),
+        "items": [
+            {"itemId": oi.item_id, "productId": oi.product_id, "variantId": oi.variant_id,
+             "productName": oi.product.name, "details": live_details(db, oi.details, orders[order_id], oi.item_id)}
+            for oi in pending[order_id]
+        ],
+    } for since, order_id, old in page if order_id in orders]
+
+
+def _worksheet_changed(changes: dict, items) -> Optional[str]:
+    """When a worksheet printed at the sale went out of date for the cuts still to be made."""
+    at = max((changes[i.item_id][1] for i in items if i.item_id in changes and changes[i.item_id][1]), default=None)
+    return at.isoformat() if at else None
 
 
 def count_pending_cutting_orders(db: Session, current_user) -> dict:
     """How many orders wait for a cutting report: `recent` ones, and `old` ones (see above)."""
     require_role(["manager", "cashier", "ceo", "admin"], current_user)
-    dates = db.exec(select(Order.orderId, Order.created_at).where(*_awaiting_cut()).distinct()).all()
-    cutoff = _cut_queue_cutoff()
-    old = sum(1 for _, created in dates if created and created < cutoff)
-    return {"recent": len(dates) - old, "old": old}
+    waiting = _waiting_orders(db)
+    old = sum(1 for _, _, is_old in waiting if is_old)
+    return {"recent": len(waiting) - old, "old": old}
 
 
 ORDER_ENTITY_TYPES = {"order", "order_undo", "offcut_correction", "profile_offcut_correction",

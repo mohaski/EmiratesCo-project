@@ -4,7 +4,8 @@
 // Used by the printed worksheet (ReceiptPage) and the manager-facing order
 // review screen (OrderSummaryPage) — see cuttingInstructionFormat.js for the
 // shared formatters/themes that let one component serve both.
-import { RECEIPT_THEME, fmtLen, fmtMm, groupCuts, canonicalWH, pieceName, sourceName } from '../../utils/cuttingInstructionFormat';
+import { RECEIPT_THEME, fmtLen, fmtMm, groupCuts, canonicalWH, pieceName, sourceName, wholeSheetName } from '../../utils/cuttingInstructionFormat';
+import { WholeSheetNote } from './GlassSheetBits';
 
 // Shown when the offcut this event consumed was itself produced by an order
 // whose cutting hasn't been reported done yet — advisory only (see
@@ -48,6 +49,7 @@ const KeepNumber = ({ pieceId, draft }) => (pieceId && !draft ? <strong> &middot
 // server/core/inventory/sourceNotice.py): where the material really comes from on the floor,
 // bars being cut in the order sales are confirmed. A sale confirmed before the one whose
 // leftover it was recorded against opens the bar itself: "New bar", and what is really left.
+// The same when a cut recorded before this one turned out never to have been made.
 const CuttingInstructionLine1D = ({ src, theme, renderActions, draft }) => {
     const phys = src.physical;
     const keep = phys ? phys.keep : src.remainder_created;
@@ -59,7 +61,9 @@ const CuttingInstructionLine1D = ({ src, theme, renderActions, draft }) => {
                 {phys
                     ? (phys.kind === 'new_bar'
                         ? <>Source: New bar</>
-                        : <>Source: {fmtLen(phys.length)} piece<span style={{ textTransform: 'none', fontWeight: theme.dimWeight, color: theme.dim }}>{phys.after_order_no ? ` (left after Order #${phys.after_order_no}'s cut)` : ''}</span></>)
+                        : <>Source: {phys.piece_id ? pieceName(phys.piece_id) : `${fmtLen(phys.length)} piece`}<span style={{ textTransform: 'none', fontWeight: theme.dimWeight, color: theme.dim }}>
+                            {phys.piece_id ? ` (${fmtLen(phys.length)}${phys.after_order_no ? `, left after Order #${phys.after_order_no}'s cut` : ''})`
+                                : phys.after_order_no ? ` (left after Order #${phys.after_order_no}'s cut)` : ''}</span></>)
                     : src.source === 'offcut'
                         ? <>Source: {sourceName(src)}<span style={{ textTransform: 'none', fontWeight: theme.dimWeight, color: theme.dim }}> ({fmtLen(src.offcut_length)} available)</span></>
                         : <>Source: New bar</>
@@ -78,7 +82,7 @@ const CuttingInstructionLine1D = ({ src, theme, renderActions, draft }) => {
                 <div style={{ display: 'flex', alignItems: 'center', gap: '5px', marginTop: '2px' }}>
                     <CutChip variant={keepStatus === 'scrap' ? 'waste' : 'stock'} theme={theme} />
                     <span style={{ color: theme.dim, fontWeight: theme.dimWeight }}>
-                        {fmtLen(keep)}{keepStatus !== 'scrap' && !phys && <KeepNumber pieceId={src.remainder_piece_id} draft={draft} />}
+                        {fmtLen(keep)}{keepStatus !== 'scrap' && <KeepNumber pieceId={phys ? phys.keep_piece_id : src.remainder_piece_id} draft={draft} />}
                     </span>
                 </div>
             )}
@@ -182,13 +186,14 @@ const CuttingInstructionLine2D = ({ src, theme, renderActions, draft }) => {
                 <div style={{ display: 'flex', alignItems: 'baseline', gap: '0.5rem', justifyContent: 'space-between', flexWrap: 'wrap' }}>
                     <div>
                         <div style={{ fontSize: '8px', fontWeight: 700, letterSpacing: '0.05em', textTransform: 'uppercase', color: theme.label }}>
-                            {src.source === 'offcut' ? `Source: ${sourceName(src)}` : 'Source: New sheet'}
+                            {src.physical ? `Source: part of ${wholeSheetName(src.physical)}` : src.source === 'offcut' ? `Source: ${sourceName(src)}` : 'Source: New sheet'}
                         </div>
                         <strong style={{ color: theme.strong, fontSize: '11.5px' }}>{fmtMm(wide)} x {fmtMm(narrow)}</strong>
                     </div>
                     {renderActions && renderActions(src)}
                 </div>
                 {src.pending_source_notice && <PendingSourceNotice notice={src.pending_source_notice} theme={theme} />}
+                {src.physical && <WholeSheetNote physical={src.physical} w={src.offcut_width} h={src.offcut_height} color={theme.warn} />}
                 <div style={{ marginTop: '3px', paddingLeft: '6px', borderLeft: `2px solid ${theme.border}` }}>
                     {groups.map((g, i) => (
                         <div key={i} style={{ display: 'flex', alignItems: 'center', gap: '5px', marginBottom: '1px' }}>

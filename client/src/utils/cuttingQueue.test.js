@@ -12,6 +12,9 @@ test('orders are grouped by the shop\'s day, keeping their order', () => {
     ], now);
     assert.deepEqual(groups.map(g => [g.label, g.orders.map(o => o.orderId)]),
         [['Today', [4]], ['Yesterday', [3, 2]], ['Tuesday 22 December', [1]]]);
+    // Placed in October, re-cut today: today's work.
+    const recut = groupByDay([order(9, '2026-10-09T12:00:00', [90], { waitingSince: '2026-12-26T00:05:00' })], now);
+    assert.equal(recut[0].label, 'Today');
     assert.deepEqual(groupByDay(undefined), []);
     assert.equal(groupByDay([order(1, null)], now)[0].label, 'No date');
 });

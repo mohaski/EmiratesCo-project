@@ -3,7 +3,8 @@ import api from '../../services/api';
 import { useAuth } from '../../context/AuthContext';
 import { useToast } from '../../context/ToastContext';
 import { wsEvents } from '../../utils/wsEvents';
-import { parseServerDate } from '../../utils/dates';
+import { parseServerDate, shopDay } from '../../utils/dates';
+import { worksheetChange } from '../../utils/cuttingInstructionFormat';
 import { groupByDay, itemIdsOf, matchesQuery, tickState, toggled } from '../../utils/cuttingQueue';
 import { extractErrorMessage } from '../../utils/toast';
 import ConfirmationModal from '../common/ConfirmationModal';
@@ -34,7 +35,10 @@ function OrderRow({ order, ticked, onToggle, onCorrect }) {
     const ids = itemIdsOf([order]);
     const state = tickState(ids, ticked);
     const several = ids.length > 1;
-    const time = order.createdAt && parseServerDate(order.createdAt)
+    const changed = worksheetChange(order);
+    const since = order.waitingSince ?? order.createdAt; // re-cut after an edit: the day it was changed
+    const placed = shopDay(order.createdAt);
+    const time = since && parseServerDate(since)
         .toLocaleTimeString('en-GB', { timeZone: 'Africa/Nairobi', hour: '2-digit', minute: '2-digit' });
     return (
         <div data-order={order.orderNo ?? order.orderId} style={{
@@ -47,10 +51,15 @@ function OrderRow({ order, ticked, onToggle, onCorrect }) {
                 <span style={{ fontSize: '0.95rem', fontWeight: 800, color: '#e2e8f0' }}>Order {order.orderNo ?? order.orderId}</span>
                 <span style={{ fontSize: '0.82rem', fontWeight: 600, color: '#94a3b8' }}>{order.customerName || 'Walk-in Customer'}</span>
                 <span style={{ marginLeft: 'auto', fontSize: '0.72rem', color: '#64748b' }}>
-                    {several && state === 'some' ? `${ids.filter(id => ticked.has(id)).length} of ${ids.length} items · ` : ''}{time}
+                    {several && state === 'some' ? `${ids.filter(id => ticked.has(id)).length} of ${ids.length} items · ` : ''}{placed !== shopDay(since) ? `placed ${placed} · changed ` : ''}{time}
                 </span>
             </label>
             <div style={{ padding: '0 1.25rem 0.875rem', display: 'flex', flexDirection: 'column', gap: '0.625rem' }}>
+                {changed && (
+                    <div data-testid="worksheet-changed" style={{ fontSize: '0.76rem', fontWeight: 600, color: '#fbbf24', lineHeight: 1.5 }}>
+                        {changed} Check that the cutter worked from the new one.
+                    </div>
+                )}
                 {order.items.map(item => (
                     <div key={item.itemId} data-item={item.itemId}>
                         <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', cursor: several ? 'pointer' : 'default' }}>

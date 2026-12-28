@@ -1,8 +1,36 @@
 /**
  * Cut-answer helpers shared by the confirmation dialog, the calculators (edit mode) and the
  * Correct-answers dialog. An answer for one cut line:
- *   { physicalState: 'not_cut' | 'already_cut', resolution, laterCuts: { "<item_id>": state } }
+ *   { physicalState: 'not_cut' | 'already_cut', resolution, laterCuts: { "<item_id>": state },
+ *     reportsWrong: ["<item_id>", …] }
+ * reportsWrong: the later cuts answered "not cut" although they were reported cut, where the
+ * operator confirmed that the report was wrong (the order then goes back on the cutting queue).
  */
+
+const isWrong = (answer, itemId) => (answer?.reportsWrong || []).includes(String(itemId));
+
+/** Is this "not cut" against that order's own cutting report, and not confirmed yet? */
+export function disputesReport(laterCut, answer) {
+    return !!laterCut.reported_at && answer?.laterCuts?.[String(laterCut.item_id)] === 'not_cut'
+        && !isWrong(answer, laterCut.item_id);
+}
+
+/** The answer with one later cut's state chosen. */
+export function withLaterCut(answer, itemId, state) {
+    const id = String(itemId);
+    return {
+        physicalState: answer?.physicalState ?? null,
+        resolution: answer?.resolution ?? null,
+        laterCuts: { ...(answer?.laterCuts || {}), [id]: state },
+        // A new choice is a new question: an earlier confirmation doesn't carry over.
+        reportsWrong: (answer?.reportsWrong || []).filter(x => x !== id),
+    };
+}
+
+/** The answer with "that report was wrong" confirmed for one later cut. */
+export function withReportWrong(answer, itemId) {
+    return { ...answer, reportsWrong: [...new Set([...(answer?.reportsWrong || []), String(itemId)])] };
+}
 
 /** Is this line fully answered - its own cut and every later cut from the same material? */
 export function lineAnswered(line, answer) {
@@ -11,7 +39,8 @@ export function lineAnswered(line, answer) {
     if (answer.physicalState === 'not_cut' && line.not_cut_refused) return false;
     return (line.later_cuts || []).every(lc => {
         const v = answer.laterCuts?.[String(lc.item_id)];
-        return v === 'not_cut' || v === 'already_cut';
+        if (v === 'not_cut') return !lc.not_cut_refused && !disputesReport(lc, answer);
+        return v === 'already_cut';
     });
 }
 
@@ -29,6 +58,7 @@ export function answersPayload(lines, answers) {
             physicalState: a.physicalState,
             resolution: a.physicalState === 'already_cut' ? (a.resolution || 'return_to_pool') : null,
             laterCuts: { ...(a.laterCuts || {}) },
+            reportsWrong: [...(a.reportsWrong || [])],
         };
     });
     return payload;

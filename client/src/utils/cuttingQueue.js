@@ -4,18 +4,18 @@ import { parseServerDate } from './dates.js';
 const ZONE = 'Africa/Nairobi';
 const dayKey = (date) => date.toLocaleDateString('en-CA', { timeZone: ZONE }); // 2026-12-26
 
-/** Orders under the day they were placed (shop time), in the order given:
- * [{ key, label, orders }]. */
+/** Orders under the day they came to the cutter (shop time), in the order given: the day they
+ * were placed, or the day an edit gave them something new to cut. [{ key, label, orders }]. */
 export function groupByDay(orders, now = new Date()) {
     const today = dayKey(now);
     const yesterday = dayKey(new Date(now.getTime() - 24 * 60 * 60 * 1000));
     const groups = new Map();
     (orders || []).forEach(order => {
-        const placed = parseServerDate(order.createdAt);
-        const key = Number.isNaN(placed.getTime()) ? '' : dayKey(placed);
+        const since = parseServerDate(order.waitingSince ?? order.createdAt);
+        const key = Number.isNaN(since.getTime()) ? '' : dayKey(since);
         if (!groups.has(key)) {
             const label = key === today ? 'Today' : key === yesterday ? 'Yesterday'
-                : key ? placed.toLocaleDateString('en-GB', { timeZone: ZONE, weekday: 'long', day: 'numeric', month: 'long' })
+                : key ? since.toLocaleDateString('en-GB', { timeZone: ZONE, weekday: 'long', day: 'numeric', month: 'long' })
                     : 'No date';
             groups.set(key, { key, label, orders: [] });
         }

@@ -12,6 +12,12 @@ const NAIROBI_OFFSET = '+03:00';
 const HAS_ZONE = /(?:[zZ]|[+-]\d{2}:?\d{2})$/;
 const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
 
+/** "9 October" - in shop time, wherever the screen is. '' for an empty value. */
+export const shopDay = (value) => {
+    const at = parseServerDate(value);
+    return Number.isNaN(at.getTime()) ? '' : at.toLocaleDateString('en-GB', { timeZone: 'Africa/Nairobi', day: 'numeric', month: 'long' });
+};
+
 export const parseServerDate = (value) => {
     if (value == null || value === '') return new Date(NaN);
     if (value instanceof Date) return value;

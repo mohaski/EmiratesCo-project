@@ -53,6 +53,7 @@ The default resolution for ALREADY_CUT is RETURN_TO_POOL: the physically conserv
 assumption is that material is still in the shop unless somebody says otherwise. Change
 DEFAULT_ALREADY_CUT_RESOLUTION if that is wrong for this business.
 """
+from datetime import datetime
 from typing import List, Optional
 
 from sqlmodel import Session, select
@@ -137,6 +138,10 @@ def corrected_as_made(db: Session, sources: list) -> bool:
 
 NOT_CUT_REFUSED = ("a cutting correction already recorded this cut as made. If that was wrong, "
                    "undo the correction first (the order's change history)")
+
+
+def _day(at) -> str:
+    return f"{at.day} {at:%B}"
 
 
 def line_ref(item_id: int, line_idx: int) -> str:
@@ -428,6 +433,8 @@ def plan_line(db: Session, item: OrderItem, line_idx: int, line: dict,
         "event_count": len(reversals),
         "default_physical_state": default_state,
         "requires_explicit_answer": requires_answer,
+        # When this item's cutting was reported, for the screen to show beside the question.
+        "reported_at": item.cutting_completed_at.isoformat() if item.cutting_completed_at else None,
         # Why "Not cut" can't be the answer for this line, or None (see corrected_as_made).
         "not_cut_refused": NOT_CUT_REFUSED if made else None,
         "allowed_resolutions": list(OFFERED_RESOLUTIONS),
@@ -714,6 +721,8 @@ def validate_decisions(plan: dict, submitted: Optional[dict], *, lenient: bool =
       - a line that requires an explicit answer did not get one
       - an answer names an unknown line, state or resolution
       - "not cut" is given for a cut a correction already recorded as made
+      - "not cut" is given for a later order's cut that was reported made, without saying that
+        report was wrong (`reportsWrong`: the later items' ids)
       - any line is answered (or defaults to) UNKNOWN
 
     A line that does not require an explicit answer falls back to its prefilled default,
@@ -737,6 +746,7 @@ def validate_decisions(plan: dict, submitted: Optional[dict], *, lenient: bool =
     missing = []
     unresolved = []
     refused = []
+    disputed = []
 
     for ref, line in known.items():
         # A line on an item the edit leaves untouched isn't moving, so it needs no decision
@@ -788,9 +798,10 @@ def validate_decisions(plan: dict, submitted: Optional[dict], *, lenient: bool =
         # Later cuts from the same bar/sheet: each one answered cut / not cut.
         later_answers = {}
         given = answer.get("laterCuts") or answer.get("later_cuts") or {}
+        wrong_reports = {str(i) for i in answer.get("reportsWrong") or []}
         for lc in line.get("later_cuts") or []:
             key = str(lc["item_id"])
-            lc_state = given.get(key) or given.get(lc["item_id"])
+            lc_state = given.get(key) or given.get(lc["item_id"]) or (given.get("null") if lc["item_id"] is None else None)
             if lc_state is None:
                 lc_state = None if require_all else lc.get("default_state")
                 if lc_state in (None, PHYS_UNKNOWN):
@@ -801,6 +812,16 @@ def validate_decisions(plan: dict, submitted: Optional[dict], *, lenient: bool =
                         continue
             if lc_state not in (PHYS_NOT_CUT, PHYS_ALREADY_CUT):
                 raise ValueError(f"Unknown cut status '{lc_state}' for {_lc_label(lc)}'s cut.")
+            if lc_state == PHYS_NOT_CUT and not lenient:
+                # That cut is on record as made. "Not cut" is only taken when whoever is
+                # answering says the record is wrong - then it goes back on the cutting queue
+                # (apply_later_cut_answers); one a correction measured has to be undone first.
+                if lc.get("not_cut_refused"):
+                    refused.append(f"{_lc_label(lc)}'s {lc.get('cut')} cut")
+                    continue
+                if lc.get("reported_at") and key not in wrong_reports:
+                    disputed.append(f"{_lc_label(lc)} was reported cut on {_day(datetime.fromisoformat(lc['reported_at']))}")
+                    continue
             later_answers[lc["item_id"]] = lc_state
 
         by_line[(line["item_id"], line["line_idx"])] = {
@@ -809,10 +830,14 @@ def validate_decisions(plan: dict, submitted: Optional[dict], *, lenient: bool =
             "line_ref": ref,
             "answered_by": answered_by,
             "later_cuts": later_answers,
+            "reports_wrong": sorted(wrong_reports & {str(i) for i in later_answers}),
         }
 
     if refused:
         raise ValueError('"Not cut" can\'t be the answer for ' + "; ".join(refused) + f": {NOT_CUT_REFUSED}.")
+    if disputed:
+        raise ValueError("; ".join(dict.fromkeys(disputed)) + ". Answer \"Already cut\", or confirm that the "
+                         "report was wrong: the order then goes back on the cutting queue.")
     if missing:
         raise ValueError(
             "Confirm whether the cutting has been done for: " + "; ".join(missing) + "."
@@ -842,6 +867,7 @@ def decisions_summary(plan: dict, decisions: ReversalDecisions) -> list:
             # no answer was sent. Read the physical_state accordingly.
             "answered_by": d.get("answered_by"),
             "later_cuts": {str(k): v for k, v in (d.get("later_cuts") or {}).items()},
+            "reports_wrong": d.get("reports_wrong") or [],
             "reconstructable": line["reconstructable"],
             "blockers": [
                 {"order_id": b["order_id"], "customer_name": b["customer_name"]}
@@ -863,46 +889,55 @@ def _lc_label(lc: dict) -> str:
 
 
 def apply_later_cut_answers(db: Session, plan: Optional[dict], decisions, order_id: int) -> list:
-    """Act on the operator's answers about LATER cuts from the same bar/sheet: a cut confirmed
-    made is marked cut on that other order, so its item leaves the cutting queue instead of
-    being cut a second time. A cut confirmed NOT made is left exactly as it is.
+    """Act on the operator's answers about LATER cuts from the same bar/sheet, so that order's
+    item is on the cutting queue exactly when its cut is still to be made: a cut confirmed made
+    is marked cut, instead of being cut a second time; one confirmed NOT made goes back on the
+    queue if it had been reported or cleared.
 
     Each change is written to that order's history, naming the order whose edit/cancel
-    confirmed it. Returns the item ids marked."""
-    from datetime import datetime as _dt
-
+    confirmed it. Returns the item ids marked cut."""
     from entities.editHistory import EditHistory
     from core.audit.opContext import current as current_op
 
     if decisions is None:
         return []
     op = current_op()
-    marked = []
-    for (_item_id, _line_idx), d in decisions.by_line.items():
+    answers: dict = {}
+    for d in decisions.by_line.values():
         for later_item_id, state in (d.get("later_cuts") or {}).items():
-            if state != PHYS_ALREADY_CUT or later_item_id in marked:
-                continue
             if later_item_id in (None, "None", ""):
                 # A cut a correction made without recording its order item (early October data):
                 # there is no queue entry to mark. int(None) used to fail the whole cancel/edit.
                 continue
-            later_item = db.get(OrderItem, int(later_item_id))
-            if later_item is None or later_item.cutting_completed:
-                continue
-            later_item.cutting_completed = True
-            later_item.cutting_completed_at = nairobi_now()
-            db.add(later_item)
+            # One item can have taken from several of these lines: any cut of it made wins.
+            if answers.get(int(later_item_id)) != PHYS_ALREADY_CUT:
+                answers[int(later_item_id)] = state
+    marked = []
+    for later_item_id, state in answers.items():
+        later_item = db.get(OrderItem, later_item_id)
+        cut = state == PHYS_ALREADY_CUT
+        if later_item is None or (later_item.cutting_completed_at is not None if cut
+                                  else not later_item.cutting_completed):
+            continue  # already recorded that way
+        before = {"item_id": later_item.item_id, "cutting_completed": later_item.cutting_completed,
+                  "cutting_completed_at": later_item.cutting_completed_at.isoformat() if later_item.cutting_completed_at else None}
+        later_item.cutting_completed = cut
+        later_item.cutting_completed_at = nairobi_now() if cut else None
+        db.add(later_item)
+        if cut:
             marked.append(later_item.item_id)
-            db.add(EditHistory(
-                entity_type="cutting_report",
-                entity_id=later_item.order_id,
-                edited_by=op.actor_id if op else None,
-                action="marked_cut",
-                before_snapshot={"item_id": later_item.item_id, "cutting_completed": False},
-                after_snapshot={"item_id": later_item.item_id, "cutting_completed": True,
-                                "confirmed_during_order": order_id,
-                                "confirmed_during_order_no": getattr(db.get(Order, order_id), "order_no", None),
-                                "op_id": op.op_id if op else None},
-                notes=f"Confirmed cut while {order_label(db, order_id)} was being changed",
-            ))
+        label = order_label(db, order_id)
+        db.add(EditHistory(
+            entity_type="cutting_report",
+            entity_id=later_item.order_id,
+            edited_by=op.actor_id if op else None,
+            action="marked_cut" if cut else "marked_not_cut",
+            before_snapshot=before,
+            after_snapshot={"item_id": later_item.item_id, "cutting_completed": cut,
+                            "confirmed_during_order": order_id,
+                            "confirmed_during_order_no": getattr(db.get(Order, order_id), "order_no", None),
+                            "op_id": op.op_id if op else None},
+            notes=(f"Confirmed cut while {label} was being changed" if cut else
+                   f"Back on the cutting queue: confirmed not cut while {label} was being changed"),
+        ))
     return marked

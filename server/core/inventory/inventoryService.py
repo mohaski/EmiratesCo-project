@@ -1581,7 +1581,7 @@ def restore_specific_offcut_sources(
                     # The saw has run, so the source piece physically no longer exists.
                     # Its remainders are left alone — those are real pieces on the floor.
                     ledger.retire_piece(db, rev.source_piece, item_id=item_id,
-                                        reason=f"confirmed already cut — {rev.detail}")
+                                        reason=f"{ledger.ALREADY_CUT_REASON} — {rev.detail}")
                 if rev.kind != resolver.KIND_NO_CREDIT and length_used > 0:
                     status = ("scrap" if (rev.credit_as_scrap or _is_scrap_1d(length_used, variant))
                               else "available")
@@ -1699,31 +1699,16 @@ def _rejoin_uncut_1d(db, product, variant, src: dict, rev, pool_key: str,
 
 
 def _bar_leftovers(db, piece, exclude=()) -> list:
-    """The leftovers of the stock bar `piece` belongs to that are still in the pool and never
-    left the bar physically: cut remainders and rejoins, not a piece returned after it was
-    already cut (restore credit), a re-measured part (correction) or anything under one. A bar
-    cut from one end has ONE such piece; records holding more (several sale windows released in
-    turn) are merged by _merge_bar_leftover."""
-    if piece is None or not piece.root_piece_id:
+    """The leftovers still in the pool of the bar `piece` physically is (ledger.stick: not a
+    piece that lies apart from it, though it came from the same 21ft bar). A bar cut from one end
+    has ONE such piece; records holding more (several sale windows released in turn) are merged by
+    _merge_bar_leftover."""
+    if piece is None or piece.geom_kind != ledger.GEOM_1D:
         return []
-    tree = {p.piece_id: p for p in db.exec(select(OffcutPiece).where(
-        OffcutPiece.root_piece_id == piece.root_piece_id)).all()}
-    root = tree.get(piece.root_piece_id)
-    if root is None or root.origin != ledger.ORIGIN_STOCK_UNIT or root.geom_kind != ledger.GEOM_1D:
-        return []
-    separate = (ledger.ORIGIN_RESTORE_CREDIT, ledger.ORIGIN_CORRECTION, ledger.ORIGIN_MANUAL_ENTRY, ledger.ORIGIN_LEGACY)
-
-    def on_the_bar(p):
-        cur = p
-        while cur is not None:
-            if cur.origin in separate:
-                return False
-            cur = tree.get(cur.parent_piece_id) if cur.parent_piece_id else None
-        return True
-    return sorted((p for p in tree.values()
+    return sorted((p for p in ledger.stick(db, piece)
                    if p.piece_id not in exclude and p.state == ledger.STATE_AVAILABLE
                    and p.geom_kind == ledger.GEOM_1D and p.offcut_row_id is not None
-                   and p.origin in (ledger.ORIGIN_CUT_REMAINDER, ledger.ORIGIN_REJOIN) and on_the_bar(p)),
+                   and p.origin in (ledger.ORIGIN_CUT_REMAINDER, ledger.ORIGIN_REJOIN)),
                   key=lambda p: p.piece_id)
 
 

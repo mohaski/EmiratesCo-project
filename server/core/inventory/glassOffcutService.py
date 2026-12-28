@@ -1776,7 +1776,7 @@ def _restore_one_source(db: Session, product: Product, variant: Optional[Variant
                 # The cutter has run, so the source piece physically no longer exists. Its
                 # remainders are left alone — those are real pieces on the floor.
                 ledger.retire_piece(db, rev.source_piece, item_id=item_id,
-                                    reason=f"confirmed already cut — {rev.detail}")
+                                    reason=f"{ledger.ALREADY_CUT_REASON} — {rev.detail}")
             if rev.kind != resolver.KIND_NO_CREDIT:
                 for piece in src.get("cuts", []):
                     w, h = piece.get("width"), piece.get("height")
@@ -2339,7 +2339,7 @@ def rejoin_uncut_2d(db, product, variant, src, group_srcs, rev, pool_key, item_i
     # The source sheet no longer exists as one piece; its material now lives in the outputs
     # and in whatever later orders took.
     ledger.retire_piece(db, rev.source_piece, item_id=item_id,
-                        reason="not cut - uncut glass rejoined as " + ", ".join(outputs))
+                        reason=ledger.NOT_CUT_REASON + "uncut glass rejoined as " + ", ".join(outputs))
     return True
 
 

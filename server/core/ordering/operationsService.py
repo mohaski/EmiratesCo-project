@@ -160,6 +160,7 @@ def correction_plan(op_id: str, db: Session, current_user) -> dict:
                 "physicalState": prev.get("physical_state"),
                 "resolution": prev.get("resolution"),
                 "laterCuts": prev.get("later_cuts") or {},
+                "reportsWrong": prev.get("reports_wrong") or [],
             }
         plan["can_edit"] = True
         plan["can_cancel"] = True
