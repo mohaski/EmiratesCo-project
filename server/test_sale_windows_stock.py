@@ -1,4 +1,4 @@
-"""Sale windows vs the rest of the stock system (plan T7, T9-T17).
+"""Sale windows vs the rest of the stock system (plan T7, T9-T12, T14-T17).
 
   A  T9   window items are never marked cut; a confirmed window is in the cutting queue once
   B  T10  a cart built in a window ends exactly where a checkout of that cart does
@@ -6,11 +6,10 @@
           (pool<->ledger, stock<->journal, TRACE), bar material conserved, no stray holds
   D  T11  restock racing a window save loses neither
   E  T12  the sweeper racing a save: one wins, never half of each
-  F  T13  the sweeper does nothing while a failover push/receive is running
-  G  T14  undo of an edit whose returned piece a window then used is refused, and stays safe
-  H  T15  a window-confirmed order lives on like any order: edit, cutting report, cancel
-  I  T16  open-container sales: an abandoned window never invents pieces or revenue
-  J  T17  order numbers stay unique and gap-free under concurrent confirms and checkouts
+  F  T14  undo of an edit whose returned piece a window then used is refused, and stays safe
+  G  T15  a window-confirmed order lives on like any order: edit, cutting report, cancel
+  H  T16  open-container sales: an abandoned window never invents pieces or revenue
+  I  T17  order numbers stay unique and gap-free under concurrent confirms and checkouts
 
 Runs on emiratesco_edit_test (DATABASE_URL). Run from server/.
 """
@@ -378,22 +377,8 @@ def run():
             T.close_all(db)
         clean(db, "E", since)
 
-        # ── F. sweeper during failover ───────────────────────────────────────
-        print("F. The sweeper does nothing while a failover push/receive runs (T13)")
-        import main as app_main
-        from core.failover.service import _operation_lock
-        w = set_cart(db, alice, open_w(db, alice), [cut(ep, ev, 4.0)])
-        M.backdate(db, w.windowId, 16)
-        with _operation_lock:
-            n = app_main.sweep_idle_windows_once()
-        db.expire_all()
-        check("during failover: nothing expired", n == 0 and db.get(SaleWindow, w.windowId).closed_at is None, n)
-        n = app_main.sweep_idle_windows_once()
-        db.expire_all()
-        check("after failover: the idle window expires", n == 1 and db.get(SaleWindow, w.windowId).close_reason == "expired", n)
-
-        # ── G. undo interplay ────────────────────────────────────────────────
-        print("G. Undo of an edit whose returned piece a window then used (T14)")
+        # ── F. undo interplay ────────────────────────────────────────────────
+        print("F. Undo of an edit whose returned piece a window then used (T14)")
         gp, gv2 = T.seed_product(db, cat, "G Bar", kind="bar", stock=3)
         since = rebaseline(db)
         o = checkout(db, alice, [cut(gp, gv2, 5.0)])
@@ -424,10 +409,10 @@ def run():
         # Decided (SALE_WINDOWS_INTEGRATION_PLAN.md D6): refused, with a reason, even after the
         # window is released - the undo can't tell what that window's cut did to the piece.
         check("after the window closes: the undo is still refused, with a reason", bool(reasons), reasons)
-        clean(db, "G", since)
+        clean(db, "F", since)
 
-        # ── H. a window-confirmed order's later life ─────────────────────────
-        print("H. A window-confirmed order: edit, cutting report, cancel (T15)")
+        # ── G. a window-confirmed order's later life ─────────────────────────
+        print("G. A window-confirmed order: edit, cutting report, cancel (T15)")
         hp, hv = T.seed_product(db, cat, "H Bar", kind="bar", stock=4)
         hg, hgv = T.seed_product(db, cat, "H Glass", kind="glass", stock=2)
         since = rebaseline(db)
@@ -441,20 +426,20 @@ def run():
         reqs[0].details["lineItems"][0]["meta"]["length"] = 8.0
         orderService.update_order(o.orderId, model.OrderEditRequest(servedBy=uuid.UUID(FakeUser(alice).userId),
                                                                     items=reqs), db, M.manager(alice))
-        clean(db, "H edit", since)
+        clean(db, "G edit", since)
         orderService.mark_cutting_complete_for_order(o.orderId, db, M.manager(alice))
-        clean(db, "H cutting report", since)
+        clean(db, "G cutting report", since)
         db.expire_all()
         check("cutting reported", all(i.cutting_completed for i in db.exec(
             select(OrderItem).where(OrderItem.order_id == o.orderId)).all()))
         o2 = confirm(db, alice, set_cart(db, alice, open_w(db, alice), [cut(hp, hv, 5.0)]))
         M.cancel_not_cut(db, o2.orderId, alice)
-        clean(db, "H cancel", since)
+        clean(db, "G cancel", since)
         check("bar material: start = stock + 8ft still sold", abs(M.total_length(db, hp, hv) + 8.0 - start) < 1e-6,
               (M.total_length(db, hp, hv), start))
 
-        # ── I. open containers ───────────────────────────────────────────────
-        print("I. Open-container sales: an abandoned window invents nothing (T16)")
+        # ── H. open containers ───────────────────────────────────────────────
+        print("H. Open-container sales: an abandoned window invents nothing (T16)")
         from entities.products import Product
         from core.inventory.openContainers import service as ocs, model as ocm
         from core.inventory.openContainers.utilization import container_usage
@@ -481,10 +466,10 @@ def run():
         oc = db.get(OpenContainer, cont.id)
         check("container: only the confirmed 5 pieces are sold", oc.units_sold == 5, oc.units_sold)
         check("usage counts only the confirmed 5 pieces", sold == 5, sold)
-        clean(db, "I", since)
+        clean(db, "H", since)
 
-        # ── J. order numbers under concurrency ───────────────────────────────
-        print("J. Order numbers: unique and gap-free under concurrency (T17)")
+        # ── I. order numbers under concurrency ───────────────────────────────
+        print("I. Order numbers: unique and gap-free under concurrency (T17)")
         jp, jv = T.seed_product(db, cat, "J Widget", kind="plain", stock=500)
         start_no = db.exec(text("SELECT last_no FROM order_number_counter")).one()[0]
         wins = [set_cart(db, alice if i % 2 else bob, open_w(db, alice if i % 2 else bob),

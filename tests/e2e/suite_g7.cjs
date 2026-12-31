@@ -275,28 +275,7 @@ const mkOrder = async (cust = CUST) => (await api(M, '/orders/', { method: 'POST
     await p.context().close();
   }
 
-  console.log('15. A timed-out failover push is followed to its result');
-  {
-    const p = await newPage(browser, 'qa_manager');
-    let pushedAt = null;
-    await p.route(/:8010\/failover\/status/, async r => {
-      const resp = await r.fetch(); const j = await resp.json();
-      j.peer_reachable = true; j.operation_in_progress = false;
-      if (pushedAt && Date.now() - pushedAt > 4000) j.last_push = { direction: 'push', timestamp: new Date().toISOString(), success: true, detail: 'Restored on peer', peer: 'peer' };
-      r.fulfill({ response: resp, json: j });
-    });
-    await p.route(/:8010\/failover\/push/, async r => { pushedAt = Date.now(); r.fulfill({ status: 504, contentType: 'application/json', body: '{"detail":"Gateway Timeout"}' }); });
-    await p.goto(BASE + '/failover'); await p.waitForTimeout(1500);
-    await p.getByRole('button', { name: /Fail over to/ }).click(); await p.waitForTimeout(1500);
-    check('says the push may still be running', /may still be running/.test(await body(p)));
-    await p.waitForTimeout(9000);
-    const t = await body(p);
-    check('then reports it finished', /The push finished/.test(t) && !/may still be running/.test(t));
-    check('no page errors', p.errs.length === 0, p.errs.join(' | '));
-    await p.context().close();
-  }
-
-  console.log('16. A quotation is priced by the server - and agrees with the screen');
+  console.log('15. A quotation is priced by the server - and agrees with the screen');
   {
     const p = await newPage(browser, 'qa_cashier');
     await p.goto(BASE + '/invoice'); await p.waitForTimeout(800); await pickCustomer(p);

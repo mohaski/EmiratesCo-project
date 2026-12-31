@@ -781,21 +781,6 @@ export const WindowService = {
     provisionalOffcuts: async () => (await api.get('/windows/provisional-offcuts')).data,
 };
 
-export const FailoverService = {
-    /** This machine's identity, peer reachability, last sync timestamps, and history. */
-    getStatus: async () => {
-        const response = await api.get('/failover/status');
-        return response.data;
-    },
-    /** Dumps this machine's DB, pushes it to the configured peer, and has the
-     * peer restore it — the peer's current data is overwritten. No body: the
-     * peer URL/secret are server-side config only. */
-    pushToPeer: async () => {
-        const response = await api.post('/failover/push');
-        return response.data;
-    },
-};
-
 // Attach services to api instance for convenience
 api.orderService = OrderService;
 api.invoiceService = InvoiceService;
@@ -808,7 +793,6 @@ api.settingsService = SettingsService;
 api.toolService = ToolService;
 api.stockSessionService = StockSessionService;
 api.openContainerService = OpenContainerService;
-api.failoverService = FailoverService;
 api.windowService = WindowService;
 
 export default api;

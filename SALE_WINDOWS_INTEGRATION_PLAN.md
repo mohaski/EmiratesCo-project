@@ -110,12 +110,6 @@ about windows, and master has grown a lot of such code since the branch was writ
 10. `undo._op_label` and `analyse` messages print `Order #{orderId}`. Once windows use up
     ids, that is not the number on the receipt.
 
-### Background sweeper
-11. The sweeper runs every 30 s, **including during a failover receive**, when
-    `pg_restore --clean` is dropping and recreating tables. It can fail, or write stock
-    changes into a half-restored database. It must skip while
-    `failover.service._operation_lock` is held.
-
 ### Client
 12. **Calculators don't credit a window line's own held stock.** `heldByEditedItem` only
     counts edits of saved orders (`_sourceItemId`). With stock at 10 and a line holding 8,
@@ -239,8 +233,7 @@ Each phase ends with its tests green **and** every existing suite green.
 - D6. **Dry-run cart check:** `POST /windows/{id}/cart/check` runs `_rebuild_items` in a
   SAVEPOINT and rolls back. In window mode the calculators use it instead of `edit_order_id`
   (fixes bug 13).
-- D7. **Sweeper:** skip while `failover.service._operation_lock.locked()`. Keep one worker
-  (NSSM `--workers 1`). Expire with `skip_locked` as now.
+- D7. **Sweeper:** keep one worker (NSSM `--workers 1`). Expire with `skip_locked` as now.
 - D8. **Heartbeat** (decision D1): `POST /windows/{id}/touch`, called by Checkout every
   60 s while it is visible. Refuse past the 30 min cap.
 - D9. **Release on sign out** (decision D3): `DELETE /windows/mine`.
@@ -325,7 +318,6 @@ The tests below are **new**. Each one targets a gap those suites cannot see.
 | T10 | **Same result as checkout.** A cart built in a window (append path and remove/edit path) and confirmed leaves the same stock, offcuts and `offcut_sources` as `create_order` of that cart from the same starting state. | The incremental-append change (D5) |
 | T11 | **Concurrency:**<br>• two users race for the last unit or last offcut → exactly one wins, stock never negative;<br>• forced deadlock → retried;<br>• restock and window save at once → no lost update. | Bug 21; overselling |
 | T12 | Sweeper vs save at the 15-min boundary → either the save wins (clock reset) or expiry wins (410). Never half of each. | Partial release |
-| T13 | Sweeper during a failover receive → skipped, no errors. After the restore, windows that came in the dump expire correctly and stock reconciles. | Bug 11 |
 | T14 | **Undo interplay:**<br>• edit returns a piece → a window uses it → undo refused with a clear reason;<br>• that window is released → undo still safe and integrity clean;<br>• undo of an edit on a window-confirmed order works. | Undo corrupting stock |
 | T15 | Window-confirmed order, then edit qty, offcut correction, cutting report, cancel within the week. Each fully reverses (bars recombine), and integrity is clean after each. | Window orders behaving differently from checkout orders later |
 | T16 | Open container: window A opens a box, window B sells loose pieces from it, A is released → no invented pieces. Container usage and revenue count only confirmed sales. | Inflated stock and revenue |
