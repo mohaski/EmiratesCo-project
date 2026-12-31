@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Backend suites, service tests, then every browser suite. Servers as in tests/README.md.
-DIR="$(cd "$(dirname "$0")" && pwd)"
-echo "### backend"; "$DIR/run_backend_tests.sh"; b=$?
-echo "### browser"; "$DIR/run_browser_suites.sh"; w=$?
-exit $(( b || w ))
+# Every test of the project: client unit tests, server suites, service tests, browser suites.
+# Run it before each deploy. No servers needed. What it does and its options: tests/run_all.py.
+source "$(dirname "$0")/_testdb.sh"
+exec "$PY" "$TESTS/run_all.py" "$@"

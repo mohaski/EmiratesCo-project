@@ -62,6 +62,12 @@ Development: server\dev.bat        → port 8001 → auto-reloads on save, run m
 
 Open `http://localhost:5173` for dev work — never `127.0.0.1:8000`, that's what workers are using live.
 
+**Before shipping a change**, run every test on the development machine (needs `bash` and
+PostgreSQL's own programs; it uses throwaway databases, never the live one):
+```bash
+tests/run_all.sh                # ship only if it ends with ALL PASSED
+```
+
 **Shipping a change to production once tested in dev:**
 ```powershell
 cd client && npm run build      # rebuilds client/dist
