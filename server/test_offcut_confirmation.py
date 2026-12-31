@@ -152,8 +152,9 @@ def run_confirmed(physical_state, resolution):
 
     plan = rp.build_plan(db, order)
     ref = plan["lines"][0]["line_ref"]
+    # The cut was reported: "not cut" has to say that report was wrong.
     decisions = rp.validate_decisions(
-        plan, {ref: {"physicalState": physical_state, "resolution": resolution}})
+        plan, {ref: {"physicalState": physical_state, "resolution": resolution, "reportsWrong": [item.item_id]}})
 
     src = item.details["lineItems"][0]["offcut_sources"][0]
     source_piece_id = src["source_piece_id"]
@@ -254,6 +255,17 @@ def test_validation():
     check_raises("an answer for a line that isn't on this order is rejected",
                  lambda: rp.validate_decisions(plan, {"99999:0": {"physicalState": rp.PHYS_NOT_CUT}}),
                  must_contain="not part of this order")
+
+    for wrong in ([], [item.item_id + 1]):
+        check_raises(f"'not cut' against its own report, reportsWrong={'another item' if wrong else 'nothing'}: refused",
+                     lambda: rp.validate_decisions(plan, {ref: {"physicalState": rp.PHYS_NOT_CUT, "reportsWrong": wrong}}),
+                     must_contain="was reported cut on")
+    told = rp.validate_decisions(plan, {ref: {"physicalState": rp.PHYS_NOT_CUT, "reportsWrong": [str(item.item_id)]}})
+    check("confirmed wrong: accepted, and kept on record",
+          told.for_line(item.item_id, 0)["reports_wrong"], [str(item.item_id)])
+    same = rp.validate_decisions(plan, {ref: {"physicalState": rp.PHYS_ALREADY_CUT, "reportsWrong": [item.item_id]}})
+    check("'already cut' agrees with the report: nothing is recorded as wrong",
+          same.for_line(item.item_id, 0)["reports_wrong"], [])
 
     # An untouched order needs no payload at all — this is the common case and it has to
     # keep behaving exactly as it did before Phase 3.

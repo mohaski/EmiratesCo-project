@@ -413,6 +413,12 @@ def chain_walk(db: Session, remainder: Optional[OffcutPiece], *, exclude_item_id
     return consumers, None
 
 
+def _sources_of(item: OrderItem, piece_id: int) -> list:
+    """The item's recorded cuts that were taken from this piece."""
+    return [s for line in ((item.details or {}).get("lineItems") or []) if isinstance(line, dict)
+            for s in (line.get("offcut_sources") or []) if isinstance(s, dict) and s.get("source_piece_id") == piece_id]
+
+
 def later_cut_info(db: Session, consumed: OffcutPiece) -> dict:
     """What the operator is shown about one later cut: whose order, what size, and whether
     that order's cutting was already reported."""
@@ -445,5 +451,7 @@ def later_cut_info(db: Session, consumed: OffcutPiece) -> dict:
         "product_name": product.name if product else None,
         "cut": label,
         "default_state": rp.default_physical_state(item) if item else rp.PHYS_UNKNOWN,
+        "reported_at": item.cutting_completed_at.isoformat() if item and item.cutting_completed_at else None,
+        "not_cut_refused": rp.NOT_CUT_REFUSED if item and rp.corrected_as_made(db, _sources_of(item, consumed.piece_id)) else None,
         "piece_id": consumed.piece_id,
     }

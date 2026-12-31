@@ -123,13 +123,11 @@ npm run build         # production build -> client/dist, served by the FastAPI b
 ```
 
 ### Tests
-Backend tests are standalone scripts (not pytest) that run against a real database
-using dedicated fixture products, e.g.:
 ```bash
-cd server
-python test_glass_offcut_logic.py
-python test_offcut_logic.py
+tests/run_all.sh      # everything, in a few minutes; needs no servers running
 ```
+Run it before each deploy, and deploy only when it ends with `ALL PASSED`. The suites are
+standalone scripts (not pytest) on throwaway databases, never on live - see `tests/README.md`.
 
 ## Deployment
 

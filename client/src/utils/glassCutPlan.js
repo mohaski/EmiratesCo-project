@@ -8,6 +8,8 @@
 // layout (every cut runs edge to edge of the part it splits), so the cut order can be
 // worked out from the positions alone — same idea as glassOffcutService._split.
 
+import { pieceName, wholeSheetName, wholeSheetText } from './cuttingInstructionFormat.js';
+
 const EPS = 1; // mm
 export const r0 = (v) => Math.round(v);
 
@@ -70,17 +72,19 @@ export function buildGlassPlan(items) {
                 rems: rems.map(r => ({ ...tr(r), kind: r.status === 'scrap' ? 'waste' : 'keep', pieceId: r.piece_id ?? null })),
                 firstLine: Math.min(...members.map(m => m.L.n)),
                 pendingNotice: members.map(m => m.ev.pending_source_notice).find(Boolean) || null,
+                whole: ev.physical || null, // the uncut sheet this source is still a part of
             };
             if (positioned) fillGaps(p);
             raw.push(p);
         });
     });
 
-    // A panel cut from another panel's KEEP leftover in this same order must come after it.
+    // A panel cut from another panel's KEEP leftover in this same order must come after it, and
+    // so must one whose part another panel takes off an uncut sheet.
+    const leaves = (q, id) => q.rems.some(r => r.pieceId === id) || (q.whole?.keep || []).some(k => k.piece_id === id);
     raw.forEach(p => {
-        p.dep = p.sourcePieceId
-            ? raw.find(q => q !== p && q.rems.some(r => r.pieceId && r.pieceId === p.sourcePieceId)) || null
-            : null;
+        const from = p.whole ? p.whole.piece_id : p.sourcePieceId;
+        p.dep = from ? raw.find(q => q !== p && leaves(q, from)) || null : null;
     });
 
     const typeIdx = new Map();
@@ -215,14 +219,18 @@ export function pieceGroups(p) {
     return [...m.values()];
 }
 
+// Leftovers to keep carry their piece number: it goes on the glass, and the next worksheet
+// names its source by it.
 export function leftoverText(p) {
-    const list = (kind) => p.rems.filter(r => r.kind === kind).map(r => `${r0(r.w)}×${r0(r.h)}${r.unrecorded ? '*' : ''}`);
+    const list = (kind) => p.rems.filter(r => r.kind === kind).map(r => `${r0(r.w)}×${r0(r.h)}${r.unrecorded ? '*' : ''}${kind === 'keep' && r.pieceId ? ` #${r.pieceId}` : ''}`);
     const keep = list('keep'), waste = list('waste');
     return [keep.length ? `KEEP ${keep.join(', ')}` : '', waste.length ? `WASTE ${waste.join(', ')}` : ''].filter(Boolean).join(' · ');
 }
 
-export const sourceLabel = (p) => (p.source !== 'offcut' ? 'New sheet'
-    : p.dep ? `KEEP from ${p.dep.id}` : `Offcut #${p.offcutId}`);
+export const wholeNote = (p) => (p.whole ? wholeSheetText(p.whole, p.W, p.H) : '');
+
+export const sourceLabel = (p) => (p.whole ? `Part of ${wholeSheetName(p.whole)}` : p.source !== 'offcut' ? 'New sheet'
+    : p.dep ? `KEEP from ${p.dep.id}` : pieceName(p.sourcePieceId, p.offcutId));
 
 // 1,2,3,4 -> "1–4"; anything else listed.
 export const numRange = (nums) => {
@@ -266,7 +274,7 @@ export function textLines(p, size) {
     }, 0);
     const pieces = pieceGroups(p).reduce((a, g) => a + Math.ceil((g.ids.join('  ').length + g.ids.length * 2 + g.size.length + 8) / cpl), 0);
     const left = p.rems.length ? Math.ceil((leftoverText(p).length + 2) / cpl) : 0;
-    return steps + pieces + left + (p.dep ? 1 : 0) + (p.pendingNotice ? 1 : 0) + (p.tree ? 0 : 1);
+    return steps + pieces + left + (p.dep ? 1 : 0) + (p.pendingNotice ? 1 : 0) + Math.ceil(wholeNote(p).length / cpl) + (p.tree ? 0 : 1);
 }
 
 // Smallest piece's shorter side on paper, in mm, at a card size.
@@ -289,13 +297,14 @@ export function chooseCardSize(p) {
 // from the drawing on the wider cards, where the text sits beside it.
 const TEXT_LINE_MM = 3.9;
 const NOTE_MM = { dep: 6, pending: 7 };
+const wholeNoteMm = (p) => (p.whole ? 3.5 + 4 * Math.ceil(wholeNote(p).length / 100) : 0); // across a wide card
 export function diagramBoxMm(p) {
     const b = CARD_BOX[p.size];
     if (p.size === 'M') {
         const spare = Math.max(0, LINE_CAP.M - textLines(p, 'M'));
-        return { w: b.w, h: b.h + spare * TEXT_LINE_MM - (p.pendingNotice ? 2 : 0) };
+        return { w: b.w, h: b.h + spare * TEXT_LINE_MM - (p.pendingNotice ? 2 : 0) - (p.whole ? 2 : 0) };
     }
-    return { w: b.w, h: b.h - (p.dep ? NOTE_MM.dep : 0) - (p.pendingNotice ? NOTE_MM.pending : 0) };
+    return { w: b.w, h: b.h - (p.dep ? NOTE_MM.dep : 0) - (p.pendingNotice ? NOTE_MM.pending : 0) - wholeNoteMm(p) };
 }
 
 export function linesBlockHeight(plan, width) {

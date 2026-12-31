@@ -144,12 +144,14 @@ def scenario_1d(answer_first, correct_to=None):
     M.add_item(db, other, bar, var, [M.line_cut_1d(8)])
     db.commit()
     refs = ref_of(db, order, item)
+    # The cut is on record as reported: "not cut" has to say that report was wrong.
+    wrong = {"reportsWrong": [item.item_id]}
     M.edit(db, order, user, [M.req_from_item(item, lines=[M.line_cut_1d(8)]), M.req_from_item(acc_item)],
-           confirmations={refs[0]: answer_first})
+           confirmations={refs[0]: {**answer_first, **wrong}})
     if correct_to is not None:
         op = last_op(db, order)
         undo_engine.correct_operation(db, op.op_id, actor=M.FakeUser(user.userId), reason="test",
-                                      cut_confirmations={refs[0]: correct_to})
+                                      cut_confirmations={refs[0]: {**correct_to, **wrong}})
         db.commit()
     snap = snapshot(db, order, [bar, acc])
     ok_integrity(db, f"1D {answer_first['physicalState']} -> {correct_to and correct_to['physicalState']}")

@@ -3,6 +3,7 @@ import { heldByEditedItem } from '../../../utils/editHoldings';
 import { useAttributes } from '../../../context/AttributeContext';
 import { useProducts } from '../../../context/ProductContext';
 import { poolSiblings } from '../../../utils/poolKey';
+import { applyPick, fillPresets, isSet, missingPicks, onlyChoices, pickedVariant, presetPicks, settlePicks } from '../../../utils/attributePicks';
 
 const inputStyle = {
     background: 'rgba(255,255,255,0.06)', border: '1px solid rgba(255,255,255,0.1)',
@@ -78,27 +79,21 @@ const AccessoryCalculator = memo(({ product, initialDetails, onUpdate }) => {
     }, [attributeClasses]);
 
     const [selections, setSelections] = useState(() => {
-        if (initialDetails?.selectedAttributes) return initialDetails.selectedAttributes;
+        if (!hasVariants) return initialDetails?.selectedAttributes || {};
+        const keys = new Set();
+        product.variants.forEach(v => Object.keys(v.attributes || {}).forEach(k => keys.add(k)));
+        const fill = sel => fillPresets(product.variants, Array.from(keys), sel, presetPicks(product.defaultAttributes, Array.from(keys)));
+        if (initialDetails?.selectedAttributes) return fill(initialDetails.selectedAttributes);
         // Items saved before selectedAttributes was stored: reopen on the variant they were
         // sold as, not the default one (which reopened a Grey rivet sale as another colour).
-        const savedVariant = hasVariants && initialDetails?.variantId != null
+        const savedVariant = initialDetails?.variantId != null
             ? product.variants.find(v => String(v.variantId ?? v.id) === String(initialDetails.variantId))
             : null;
         if (savedVariant?.attributes) return { ...savedVariant.attributes };
-        const defaults = {};
-        if (hasVariants) {
-            const attrKeys = Object.keys(product.variants[0].attributes || {});
-            attrKeys.forEach(key => { defaults[key] = null; });
-        }
-        return defaults;
+        // A new item: every attribute is picked by hand (utils/attributePicks) - except one
+        // with a single possible value, or one the CEO switched to pre-select.
+        return fill(onlyChoices(product.variants, Array.from(keys)));
     });
-
-    const selectedVariant = useMemo(() => {
-        if (!hasVariants) return product;
-        return product.variants.find(v =>
-            Object.entries(selections).every(([key, val]) => v.attributes[key] === val)
-        ) || null;
-    }, [product, hasVariants, selections]);
 
     const availableAttributes = useMemo(() => {
         if (!hasVariants) return {};
@@ -114,22 +109,26 @@ const AccessoryCalculator = memo(({ product, initialDetails, onUpdate }) => {
         return result;
     }, [product.variants, hasVariants]);
 
+    // Still to choose, and the variant the choices name - never the first partial match,
+    // which sold whichever variant happened to come first.
+    const attributeKeys = useMemo(() => Object.keys(availableAttributes), [availableAttributes]);
+    const presets = useMemo(() => presetPicks(product.defaultAttributes, attributeKeys), [product.defaultAttributes, attributeKeys]);
+    const missingAttributes = useMemo(
+        () => (hasVariants ? missingPicks(product.variants, attributeKeys, selections) : []),
+        [hasVariants, product.variants, attributeKeys, selections]);
+    const selectedVariant = useMemo(() => {
+        if (!hasVariants) return product;
+        return pickedVariant(product.variants, attributeKeys, selections);
+    }, [product, hasVariants, attributeKeys, selections]);
+    const attributeError = hasVariants && missingAttributes.length === 0 && !selectedVariant
+        ? 'No item matches these choices — change one.' : null;
+
+    // The variants changed under the picks (a stock refresh, a variant removed): drop what no
+    // longer exists, so it is chosen again rather than replaced - a switched-on attribute left
+    // blank takes its preset once that is possible again.
     useEffect(() => {
-        if (hasVariants) {
-            setSelections(prev => {
-                const next = { ...prev };
-                let changed = false;
-                Object.entries(availableAttributes).forEach(([key, opts]) => {
-                    if (opts.length > 0 && !next[key]) {
-                        const def = product.defaultAttributes?.[key];
-                        next[key] = (def && opts.includes(def)) ? def : opts[0];
-                        changed = true;
-                    }
-                });
-                return changed ? next : prev;
-            });
-        }
-    }, [availableAttributes, hasVariants, product.defaultAttributes]);
+        if (hasVariants) setSelections(prev => fillPresets(product.variants, attributeKeys, settlePicks(product.variants, attributeKeys, prev), presets));
+    }, [hasVariants, product.variants, attributeKeys, presets]);
 
     const [qtyFull, setQtyFull] = useState(initialDetails?.qtyFull || 0);
     const [qtyHalf, setQtyHalf] = useState(initialDetails?.qtyHalf || 0);
@@ -146,7 +145,14 @@ const AccessoryCalculator = memo(({ product, initialDetails, onUpdate }) => {
     const [error, setError] = useState(null);
 
     useEffect(() => {
-        if (hasVariants && !selectedVariant) { onUpdate(0, { isValid: false, warning: 'Please select options' }); return; }
+        if (hasVariants && !selectedVariant) {
+            onUpdate(0, {
+                isValid: false, warning: 'Please select options',
+                ...(missingAttributes.length > 0 ? { missingAttributes } : {}), ...(attributeError ? { attributeError } : {}),
+            });
+            setError(null);
+            return;
+        }
         const activeItem = selectedVariant || product;
         const trackOffcuts = activeItem.trackOffcuts || product.trackOffcuts;
         let total = 0;
@@ -286,9 +292,13 @@ const AccessoryCalculator = memo(({ product, initialDetails, onUpdate }) => {
             onUpdate(total, { lineItems, attributes: shownAttributes, qty, salesMode, saleUnit: effectiveSaleUnit, selectedRoll, variantId: activeItem.variantId || activeItem.id, selectedAttributes: selections, isValid, warning: finalError });
         }
         setError(finalError);
-    }, [hasVariants, selectedVariant, product, selections, qtyFull, qtyHalf, cutLength, qty, salesMode, saleUnit, selectedRoll, hasRollOption, onUpdate, attributeTypesMap, openContainerMode, hasOpenPack, initialDetails]);
+    }, [hasVariants, selectedVariant, product, selections, qtyFull, qtyHalf, cutLength, qty, salesMode, saleUnit, selectedRoll, hasRollOption, onUpdate, attributeTypesMap, openContainerMode, hasOpenPack, initialDetails, missingAttributes, attributeError]);
 
-    const handleVariantSelect = (key, val) => setSelections(prev => ({ ...prev, [key]: val }));
+    const handleVariantSelect = (key, val) => setSelections(prev => {
+        // Clicking the chosen value again un-picks it; a switched-on attribute then goes back to
+        // its preset where that fits (so clicking the preset itself changes nothing).
+        return fillPresets(product.variants, attributeKeys, applyPick(product.variants, prev, key, val), presets);
+    });
     const activeItem = selectedVariant || product;
     const trackOffcuts = activeItem.trackOffcuts || activeItem.track_offcuts || product.trackOffcuts || product.track_offcuts;
     // Resolved against what's actually priced, so switching to a variant that
@@ -319,17 +329,30 @@ const AccessoryCalculator = memo(({ product, initialDetails, onUpdate }) => {
         <div>
             {/* Variant Attribute Selectors */}
             {hasVariants && Object.entries(availableAttributes).length > 0 && (
-                <div style={sectionStyle}>
-                    {Object.entries(availableAttributes).map(([key, options]) => (
+                <div style={missingAttributes.length > 0 ? { ...sectionStyle, background: 'rgba(251,146,60,0.06)', border: '1px solid rgba(251,146,60,0.4)' } : sectionStyle}>
+                    {Object.entries(availableAttributes).map(([key, options]) => {
+                        const isMissing = missingAttributes.includes(key);
+                        return (
                         <div key={key} style={{ marginBottom: '0.625rem' }}>
-                            <span style={{ ...labelStyle, display: 'block', marginBottom: '0.375rem' }}>{key}</span>
+                            <span style={{ ...labelStyle, display: 'block', marginBottom: '0.375rem', ...(isMissing ? { color: '#fb923c' } : {}) }}>
+                                {key}{isSet(presets[key]) ? '' : ' *'}{isMissing ? ' — required' : ''}
+                            </span>
                             <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.375rem' }}>
                                 {options.map(opt => (
                                     <button key={opt} onClick={() => handleVariantSelect(key, opt)} style={chipBtn(selections[key] === opt)}>{opt}</button>
                                 ))}
                             </div>
                         </div>
-                    ))}
+                        );
+                    })}
+                    {missingAttributes.length > 0 && (
+                        <p style={{ fontSize: '0.68rem', color: '#fb923c', fontWeight: 700, margin: '0.25rem 0 0' }}>
+                            Select {missingAttributes.join(' and ')} before adding.
+                        </p>
+                    )}
+                    {attributeError && (
+                        <p style={{ fontSize: '0.68rem', color: '#f87171', fontWeight: 700, margin: '0.25rem 0 0' }}>{attributeError}</p>
+                    )}
                 </div>
             )}
 

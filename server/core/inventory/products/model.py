@@ -248,6 +248,8 @@ class OffcutAdminRow(BaseModel):
     quantity: int
     # Provisional (see OffcutResponse): read-only in Offcut Management until its windows close.
     provisional: List[dict] = []
+    # The numbers cutting worksheets print for the pieces in this row (offcutLedger).
+    piece_ids: List[int] = []
     status: str
     source_item_id: Optional[int] = None
     created_at: Optional[datetime] = None

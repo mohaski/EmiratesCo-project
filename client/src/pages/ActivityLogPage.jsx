@@ -60,15 +60,24 @@ function StatCard({ label, value, sub, color }) {
     );
 }
 
-// Order edits and cancellations made since change tracking began can be undone, or re-run with
-// corrected cut answers, right from the feed (the same dialogs as the order summary page).
+// Order edits, cancellations and cutting corrections made since change tracking began can be
+// undone right from the feed, and edits/cancels re-run with corrected cut answers (the same
+// dialogs as the order summary page). A correction made BY an undo (another order moved off a
+// piece it had been given) can't be undone on its own, so it gets no button.
+const OP_KIND_BY_ENTITY = {
+    order: 'edit', order_cancellation: 'cancel',
+    offcut_correction: 'cut_correction', profile_offcut_correction: 'cut_correction',
+};
+
 function OperationActions({ item, onChanged }) {
     const [dialog, setDialog] = useState(null);
     const opId = item.after_snapshot?.op_id;
-    if (!opId || !['order', 'order_cancellation'].includes(item.entity_type)) return null;
-    const op = { op_id: opId, kind: item.entity_type === 'order' ? 'edit' : 'cancel', created_at: item.edited_at };
-    const hasCuts = (item.before_snapshot?.cut_confirmations || item.after_snapshot?.cut_confirmations || [])
-        .some(c => c.physical_state);
+    const kind = OP_KIND_BY_ENTITY[item.entity_type];
+    if (!opId || !kind || item.after_snapshot?.made_by_undo) return null;
+    const op = { op_id: opId, kind, created_at: item.edited_at };
+    const hasCuts = kind !== 'cut_correction'
+        && (item.before_snapshot?.cut_confirmations || item.after_snapshot?.cut_confirmations || [])
+            .some(c => c.physical_state);
     const btn = (color) => ({
         padding: '0.3rem 0.6rem', borderRadius: '0.5rem', border: `1px solid ${color}55`, background: `${color}1a`,
         color, fontSize: '0.68rem', fontWeight: 700, cursor: 'pointer',

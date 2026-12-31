@@ -12,4 +12,3 @@ uploads/
 .pytest_cache/
 .mypy_cache/
 backups/
-failover_state.json

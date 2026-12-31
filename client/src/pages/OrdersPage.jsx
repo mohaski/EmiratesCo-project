@@ -1,5 +1,6 @@
 import { useOrders, mapBackendOrder } from '../context/OrderContext';
 import api from '../services/api';
+import { wsEvents } from '../utils/wsEvents';
 import { useCart } from '../context/CartContext';
 import { useWindows } from '../context/WindowContext';
 import { mapItemForBackend } from '../utils/orderItemMapping';
@@ -33,12 +34,23 @@ export default function OrdersPage() {
     // with OrderSummaryPage; see hooks/useCancelOrderFlow.
     const { startCancel, cancelFlowModals } = useCancelOrderFlow({ cancelOrder });
     const [showSetPin, setShowSetPin] = useState(false);
-    const [cuttingQueueCount, setCuttingQueueCount] = useState(0);
     const canSetPin = user?.role === 'ceo' || user?.role === 'admin';
     const isCeo = user?.role === 'ceo';
     // CEO is read-only on Sales Orders — no Add To, Edit, or Cancel (mirrors
     // cashier's existing read-only + Add To, minus the Add To).
     const canManageOrders = ['manager', 'admin'].includes(user?.role);
+
+    // Shown on the tab without opening it. Only orders recent enough to ask the cutter about.
+    const [cuttingQueueCount, setCuttingQueueCount] = useState(0);
+    useEffect(() => {
+        if (isCeo) return undefined;
+        let timer = null;
+        const load = () => api.orderService.getCuttingQueueCount().then(c => setCuttingQueueCount(c.recent)).catch(() => {});
+        const refresh = () => { clearTimeout(timer); timer = setTimeout(load, 400); };
+        load();
+        const offs = [wsEvents.on('cutting_status_updated', refresh), wsEvents.on('orders_updated', refresh)];
+        return () => { offs.forEach(off => off()); clearTimeout(timer); };
+    }, [isCeo]);
 
     // Clear the highlight after a moment so it doesn't linger forever
     useEffect(() => {
@@ -321,7 +333,7 @@ export default function OrdersPage() {
                     </div>
                 )}
                 {activeTab === 'cutting' && (
-                    <CuttingQueueSection onCountChange={setCuttingQueueCount} />
+                    <CuttingQueueSection />
                 )}
             </div>
 

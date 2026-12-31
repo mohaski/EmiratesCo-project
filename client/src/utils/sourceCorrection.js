@@ -29,3 +29,17 @@ export const assignmentsPayload = (assign) => Object.entries(assign)
         const [line_idx, cut_idx] = key.split(':').map(Number);
         return { line_idx, cut_idx, source };
     });
+
+/** The length a replacement cut from a NEW bar should leave, or null when there is nothing to
+ * confirm (it comes from an offcut, or uses the bar up). `event`: the preview's replacement. */
+export const plannedNewBarLeftover = (event) =>
+    (event?.source === 'full_bar' && event.remainder_created > 0.01 ? event.remainder_created : null);
+
+/** The manager's answer about that leftover for the request, or null while it isn't complete.
+ * `planned` goes along so the server refuses an answer about another replacement. */
+export const newBarLeftoverPayload = ({ planned, state, length }) => {
+    if (!planned || !state) return null;
+    if (state !== 'measured') return { state, planned };
+    const measured = parseFloat(length);
+    return measured > 0 && measured <= planned + 0.01 ? { state, planned, length: measured } : null;
+};

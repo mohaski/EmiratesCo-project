@@ -292,6 +292,12 @@ def release_piece(
          payload={"reason": reason} if reason else None, from_state=prior)
 
 
+# How the reason starts when an edit's or cancel's answer ends a piece's life. Read back by
+# core/inventory/sourceNotice.py: the two mean opposite things on the floor.
+NOT_CUT_REASON = "not cut - "
+ALREADY_CUT_REASON = "confirmed already cut"
+
+
 def retire_piece(
     db: Session,
     piece: Optional[OffcutPiece],
@@ -501,6 +507,37 @@ def get_piece(db: Session, piece_id: Optional[int]) -> Optional[OffcutPiece]:
     return db.get(OffcutPiece, piece_id)
 
 
+def cut_length(db: Session, piece: OffcutPiece) -> Optional[float]:
+    """How much the last cut recorded on this bar piece took off it."""
+    ev = db.exec(select(OffcutPieceEvent).where(
+        OffcutPieceEvent.piece_id == piece.piece_id, OffcutPieceEvent.event == EVENT_CONSUMED)
+        .order_by(OffcutPieceEvent.seq.desc())).first()
+    length = ((ev.payload or {}).get("cut") or {}).get("length") if ev else None
+    return float(length) if length else None
+
+
+def available_piece_ids(db: Session, row_ids: Iterable[int]) -> dict:
+    """{pool row: [piece numbers in it, the one that would be used first in front]} - the numbers
+    printed on worksheets. A row holding pieces from before the ledger lists fewer than it has."""
+    ids = [r for r in row_ids if r]
+    out: dict = {}
+    if not ledger_enabled() or not ids:
+        return out
+    for row_id, piece_id in db.exec(
+            select(OffcutPiece.offcut_row_id, OffcutPiece.piece_id)
+            .where(OffcutPiece.offcut_row_id.in_(ids), OffcutPiece.state == STATE_AVAILABLE)
+            .order_by(OffcutPiece.produced_at.asc(), OffcutPiece.piece_id.asc())).all():
+        out.setdefault(row_id, []).append(piece_id)
+    return out
+
+
+def row_name(db: Session, row_id: int) -> str:
+    """What to call a pool row in a message: the number of the piece it would hand out, as
+    worksheets print it, or the row itself when its pieces predate the ledger."""
+    ids = available_piece_ids(db, [row_id]).get(row_id)
+    return f"Piece #{ids[0]}" if ids else f"Offcut #{row_id}"
+
+
 def retire_pieces_for_row(db: Session, offcut_row_id: Optional[int], *, reason: str,
                           actor_id: Optional[UUID] = None) -> int:
     """Retire every still-available piece a pooled row was projecting, because that row is
@@ -584,6 +621,27 @@ def resync_row_pieces(db: Session, offcut: Offcut, *, reason: str,
 
 def children(db: Session, piece_id: int) -> List[OffcutPiece]:
     return list(db.exec(select(OffcutPiece).where(OffcutPiece.parent_piece_id == piece_id)).all())
+
+
+# Material that left its bar: a cut piece handed back, a re-measured part, a hand entry.
+SEPARATE_ORIGINS = (ORIGIN_RESTORE_CREDIT, ORIGIN_CORRECTION, ORIGIN_MANUAL_ENTRY, ORIGIN_LEGACY)
+
+
+def stick(db: Session, piece: OffcutPiece) -> List[OffcutPiece]:
+    """Every piece record of the one bar `piece` physically is, starting with the piece that bar
+    was at first: those of its root, less what was taken off the bar as a piece of its own. (Two
+    pieces of one 21ft bar can lie apart on the rack and share a root_piece_id: the 3ft an order
+    handed back after it was cut, and the 18ft left of the bar.)"""
+    tree = {p.piece_id: p for p in db.exec(select(OffcutPiece).where(
+        OffcutPiece.root_piece_id == (piece.root_piece_id or piece.piece_id))).all()}
+    tree.setdefault(piece.piece_id, piece)
+
+    def start(p):
+        while p.origin not in SEPARATE_ORIGINS and p.parent_piece_id in tree:
+            p = tree[p.parent_piece_id]
+        return p
+    top = start(piece)
+    return [top] + [p for p in tree.values() if p is not top and start(p) is top]
 
 
 def descendants(db: Session, piece_id: int) -> List[OffcutPiece]:

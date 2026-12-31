@@ -1,10 +1,12 @@
-import { useState, useEffect, useMemo, useRef, memo } from 'react';
+import { useState, useEffect, useMemo, useRef, useCallback, memo } from 'react';
 import { heldByEditedItem } from '../../../utils/editHoldings';
 import OffcutSelectorModal from './OffcutSelectorModal';
 import api from '../../../services/api';
 import { useCart } from '../../../context/CartContext';
 import { useEditCutAnswers } from '../../../hooks/useEditCutAnswers';
 import EditCutPanel from '../../orders/EditCutPanel';
+import { PROFILE_COLORS, getProfileColorHex } from '../../../utils/colors';
+import { applyPick, fillPresets, isSet, missingPicks, onlyChoices, pickedVariant, presetPicks, savedVariantPicks, settlePicks } from '../../../utils/attributePicks';
 
 const inputStyle = {
     background: 'rgba(255,255,255,0.06)', border: '1px solid rgba(255,255,255,0.1)',
@@ -14,8 +16,39 @@ const inputStyle = {
 };
 const sectionStyle = { background: 'rgba(255,255,255,0.04)', border: '1px solid rgba(255,255,255,0.08)', borderRadius: '0.875rem', padding: '1rem', marginBottom: '0.75rem' };
 const labelStyle = { fontSize: '0.62rem', fontWeight: 700, color: '#475569', letterSpacing: '0.08em', textTransform: 'uppercase' };
+const missingSectionStyle = { background: 'rgba(251,146,60,0.06)', border: '1px solid rgba(251,146,60,0.4)' };
 
-const ProfileCalculator = memo(({ product, color, initialDetails, onUpdate, cart = [], cartIndex = null, source = 'sales' }) => {
+// Each attribute's values among the variants of one colour (all colours while none is set),
+// Length longest first.
+const buildExtraOptions = (variants, keys, color) => {
+    const extras = {};
+    (variants || []).forEach(v => {
+        if (color && v.attributes?.Color && v.attributes.Color !== color) return;
+        keys.forEach(key => {
+            const val = v.attributes?.[key];
+            if (val) { if (!extras[key]) extras[key] = new Set(); extras[key].add(val); }
+        });
+    });
+    return Object.entries(extras).reduce((acc, [key, set]) => {
+        acc[key] = Array.from(set).sort((a, b) => {
+            const nA = parseFloat(String(a).replace(/[^\d.]/g, '')), nB = parseFloat(String(b).replace(/[^\d.]/g, ''));
+            if (!isNaN(nA) && !isNaN(nB)) return key === 'Length' ? nB - nA : nA - nB;
+            return String(a).localeCompare(String(b));
+        });
+        if (key === 'Length' && acc[key][0] < acc[key][acc[key].length - 1]) acc[key].reverse();
+        return acc;
+    }, {});
+};
+
+// Every attribute is picked by hand here (utils/attributePicks), except:
+//  - Color starts on the sales page's colour (most of a sale is usually one colour) and is
+//    changed here for the odd item, without touching the page's colour.
+//  - any other one - Length included - the CEO switched to "Pre-select in Sales" in Manage
+//    Variants starts on the value the CEO chose.
+// A pre-set one can't be left blank by clicking it again. A reopened item keeps what it was
+// sold as.
+
+const ProfileCalculator = memo(({ product, color: pageColor, initialDetails, onUpdate, cart = [], cartIndex = null, source = 'sales' }) => {
     // Set while editing a saved order: the stock check then gives that order's own material
     // back first, as the edit will, instead of calling a cut impossible because this very
     // order used its hand-picked offcut up (see CartContext.editingOrderId).
@@ -26,43 +59,55 @@ const ProfileCalculator = memo(({ product, color, initialDetails, onUpdate, cart
     // Offcut selection is a POS/cutting-floor concern — invoices/quotations are
     // generated before any physical cutting happens, so there's nothing to pick from yet.
     const allowOffcutSelection = source !== 'invoice';
+    const hasVariants = product.variants?.length > 0;
 
-    const extraAttributes = useMemo(() => {
-        const extras = {};
+    // Colours this product comes in, in the sales page's order.
+    const productColors = useMemo(() => {
+        const set = new Set((product.variants || []).map(v => v.attributes?.Color).filter(isSet));
+        const known = PROFILE_COLORS.map(c => c.name).filter(n => set.has(n));
+        return [...known, ...Array.from(set).filter(n => !known.includes(n)).sort()];
+    }, [product.variants]);
+    const colorApplies = productColors.length > 0;
+    const [color, setColor] = useState(() => {
+        if (initialDetails) return initialDetails.color
+            ?? savedVariantPicks(product.variants, initialDetails.variantId)?.Color ?? null;
+        if (isSet(pageColor) && productColors.includes(pageColor)) return pageColor;
+        return onlyChoices(product.variants, ['Color']).Color ?? null;
+    });
+
+    const extraKeys = useMemo(() => {
         const attrKeys = Array.isArray(product.attributes) ? product.attributes : Object.keys(product.attributes || {});
-        const allowedKeys = attrKeys.filter(key => key !== 'Color' && key !== 'Category');
-        if (product.variants?.length > 0) {
-            product.variants.forEach(v => {
-                if (color && v.attributes?.Color && v.attributes.Color !== color) return;
-                allowedKeys.forEach(key => {
-                    const val = v.attributes?.[key];
-                    if (val) { if (!extras[key]) extras[key] = new Set(); extras[key].add(val); }
-                });
-            });
-        }
-        return Object.entries(extras).reduce((acc, [key, set]) => {
-            acc[key] = Array.from(set).sort((a, b) => {
-                const nA = parseFloat(String(a).replace(/[^\d.]/g, '')), nB = parseFloat(String(b).replace(/[^\d.]/g, ''));
-                if (!isNaN(nA) && !isNaN(nB)) return key === 'Length' ? nB - nA : nA - nB;
-                return String(a).localeCompare(String(b));
-            });
-            if (key === 'Length' && acc[key][0] < acc[key][acc[key].length - 1]) acc[key].reverse();
-            return acc;
-        }, {});
-    }, [product, color]);
+        return attrKeys.filter(key => key !== 'Color' && key !== 'Category');
+    }, [product.attributes]);
+
+    const extraAttributes = useMemo(
+        () => buildExtraOptions(product.variants, extraKeys, color),
+        [product.variants, extraKeys, color]);
+
+    // Everything picked, colour first; pickKeys lists what must be chosen.
+    const pickKeys = useMemo(() => (colorApplies ? ['Color', ...extraKeys] : extraKeys), [colorApplies, extraKeys]);
+    // Attributes the CEO switched to pre-select, with their values (never Color: see above).
+    const presets = useMemo(() => presetPicks(product.defaultAttributes, extraKeys), [product.defaultAttributes, extraKeys]);
+    // Fills the blank switched-on attributes of `sel` (extras only) whose preset some variant of
+    // colour `c` has together with the rest.
+    const fillExtras = useCallback((sel, c) => {
+        const withColor = colorApplies && isSet(c) ? { ...sel, Color: c } : sel;
+        const filled = fillPresets(product.variants, pickKeys, withColor, presets);
+        if (filled === withColor) return sel;
+        const { Color: _color, ...rest } = filled;
+        return rest;
+    }, [colorApplies, product.variants, pickKeys, presets]);
 
     const [fullQty, setFullQty] = useState(initialDetails?.full || 0);
     const [halfQty, setHalfQty] = useState(initialDetails?.half || 0);
     const [feet, setFeet] = useState(initialDetails?.feet || 0);
     const [extraSelections, setExtraSelections] = useState(() => {
-        const defaults = {};
-        Object.keys(extraAttributes).forEach(key => {
-            if (key !== 'Color') {
-                const def = product.defaultAttributes?.[key];
-                defaults[key] = (def && extraAttributes[key]?.includes(def)) ? def : extraAttributes[key]?.[0];
-            }
-        });
-        return initialDetails?.extras ? { ...defaults, ...initialDetails.extras } : defaults;
+        const only = onlyChoices(product.variants, extraKeys);
+        const sold = savedVariantPicks(product.variants, initialDetails?.variantId);
+        const base = initialDetails?.extras ? { ...only, ...initialDetails.extras }
+            : sold ? { ...only, ...Object.fromEntries(extraKeys.filter(k => isSet(sold[k])).map(k => [k, sold[k]])) }
+                : only;
+        return fillExtras(base, color);
     });
     const [fullLengtherror, setfullLengtherror] = useState(null);
     const [cuterror, setcuterror] = useState(null);
@@ -74,21 +119,48 @@ const ProfileCalculator = memo(({ product, color, initialDetails, onUpdate, cart
     const [showOffcutModal, setShowOffcutModal] = useState(false);
     const [feasibility, setFeasibility] = useState({ checking: false, ok: true, message: null });
 
+    // The variant sold is the one the picks name - never the first partial match.
+    const picks = useMemo(
+        () => (colorApplies && isSet(color) ? { ...extraSelections, Color: color } : extraSelections),
+        [colorApplies, color, extraSelections]);
+    const missingAttributes = useMemo(
+        () => (hasVariants ? missingPicks(product.variants, pickKeys, picks) : []),
+        [hasVariants, product.variants, pickKeys, picks]);
+    const variant = useMemo(
+        () => (hasVariants ? pickedVariant(product.variants, pickKeys, picks) : null),
+        [hasVariants, product.variants, pickKeys, picks]);
+    // All picked, yet no variant has them together (only after the variants changed under them).
+    const attributeError = hasVariants && missingAttributes.length === 0 && !variant
+        ? 'No item matches these choices — change one.' : null;
+
+    // The variants changed under the picks (a stock refresh, a variant removed): drop what no
+    // longer exists, so it is chosen again rather than replaced. A switched-on attribute left
+    // blank takes its preset once that is possible again.
     useEffect(() => {
+        if (!hasVariants) return;
+        if (colorApplies && isSet(color) && !productColors.includes(color)) { setColor(null); return; }
         setExtraSelections(prev => {
-            const next = { ...prev };
-            Object.keys(extraAttributes).forEach(key => {
-                if (!extraAttributes[key].includes(next[key])) {
-                    if (key !== 'Color') {
-                        const def = product.defaultAttributes?.[key];
-                        next[key] = (def && extraAttributes[key].includes(def)) ? def : extraAttributes[key][0];
-                    }
-                    else delete next[key];
-                }
-            });
-            return next;
+            const withColor = colorApplies && isSet(color) ? { ...prev, Color: color } : prev;
+            const settled = settlePicks(product.variants, pickKeys, withColor);
+            let next = prev;
+            if (settled !== withColor) {
+                const { Color: _color, ...rest } = settled;
+                next = rest;
+            }
+            return fillExtras(next, color);
         });
-    }, [product, extraAttributes]);
+    }, [hasVariants, product.variants, colorApplies, productColors, color, pickKeys, fillExtras]);
+
+    const isPreset = key => key === 'Color' || isSet(presets[key]);
+    const handlePick = (key, val) => {
+        if (isPreset(key) && picks[key] === val) return; // a pre-set one isn't cleared by a stray click
+        const { Color: nextColor, ...rest } = applyPick(product.variants, picks, key, val);
+        const newColor = colorApplies && isSet(nextColor) ? nextColor : null;
+        if (colorApplies) setColor(newColor);
+        // A colour change that rules out a preset leaves it blank; one that makes it possible
+        // again puts it back.
+        setExtraSelections(fillExtras(rest, newColor));
+    };
 
     // The bar length a custom cut can't exceed. Taken further down from the matching
     // variant's stored length (what the server cuts against); the Length label is only a
@@ -99,20 +171,19 @@ const ProfileCalculator = memo(({ product, color, initialDetails, onUpdate, cart
     }, [extraSelections]);
 
     const pricing = useMemo(() => {
-        const matchingVariant = product.variants?.find(v => {
-            if (color && v.attributes?.Color && v.attributes.Color !== color) return false;
-            return Object.entries(extraSelections).every(([key, val]) => v.attributes?.[key] === val);
-        });
-        if (matchingVariant) return {
-            priceFull: matchingVariant.price || matchingVariant.priceFull || product.priceFull || 0,
-            priceHalf: matchingVariant.priceHalf || product.priceHalf || 0,
-            priceFoot: matchingVariant.priceUnit || product.priceFoot || 0,
-            availableStock: matchingVariant.stock ?? product.stock ?? 0,
-            variantId: matchingVariant.variantId,
-            fullLength: Number(matchingVariant.length) || 0,
+        if (variant) return {
+            priceFull: variant.price || variant.priceFull || product.priceFull || 0,
+            priceHalf: variant.priceHalf || product.priceHalf || 0,
+            priceFoot: variant.priceUnit || product.priceFoot || 0,
+            availableStock: variant.stock ?? product.stock ?? 0,
+            variantId: variant.variantId,
+            fullLength: Number(variant.length) || 0,
         };
+        // Not everything chosen yet: nothing to price or check stock against. Zero prices keep
+        // the total at 0, so Add stays off.
+        if (hasVariants) return { priceFull: 0, priceHalf: 0, priceFoot: 0, availableStock: undefined, variantId: undefined, fullLength: 0 };
         return { priceFull: product.priceFull || 0, priceHalf: product.priceHalf || 0, priceFoot: product.priceFoot || 0, availableStock: product.stock || 0 };
-    }, [product, color, extraSelections]);
+    }, [product, variant, hasVariants]);
 
     const selectedLengthNum = pricing.fullLength || labelLengthNum;
 
@@ -159,7 +230,7 @@ const ProfileCalculator = memo(({ product, color, initialDetails, onUpdate, cart
     }
 
     useEffect(() => {
-        let syncValid = true;
+        let syncValid = missingAttributes.length === 0 && !attributeError;
         // Editing: the item's own full lengths come back before the new quantity is taken.
         const fullAvailable = pricing.availableStock !== undefined
             ? pricing.availableStock + heldByEditedItem(initialDetails, pricing.variantId, ['profile-full']) : undefined;
@@ -178,15 +249,16 @@ const ProfileCalculator = memo(({ product, color, initialDetails, onUpdate, cart
         if (extraSelections['Length']) attributes.push({ label: 'Length', value: extraSelections['Length'] });
         Object.entries(extraSelections).forEach(([key, val]) => { if (key !== 'Length' && key !== 'Color') attributes.push({ label: key, value: val }); });
         onUpdate(total, {
-            lineItems, attributes, full: fullQty, half: halfQty, feet, color: color || 'White', extras: extraSelections,
+            lineItems, attributes, full: fullQty, half: halfQty, feet, color: color || null, extras: extraSelections,
             variantId: pricing.variantId, offcutSelection, isValid, checkingStock: feasibility.checking,
+            ...(missingAttributes.length > 0 ? { missingAttributes } : {}), ...(attributeError ? { attributeError } : {}),
             ...(sourcePref ? { sourcePref } : {}), ...(halfSourcePref ? { halfSourcePref } : {}),
             stockError: feasibility.message || (!editCuts.complete ? 'Answer whether the original cut was made.' : null),
             // Edit mode: which saved item this is, and the cut answers given for it here.
             _sourceItemId: initialDetails?._sourceItemId,
             cutAnswers: editCuts.cartAnswers,
         });
-    }, [fullQty, halfQty, feet, pricing, color, extraSelections, offcutSelection, sourcePref, halfSourcePref, onUpdate, lineItems, feasibility, editCuts.complete, editCuts.cartAnswers, initialDetails, selectedLengthNum]);
+    }, [fullQty, halfQty, feet, pricing, color, extraSelections, offcutSelection, sourcePref, halfSourcePref, onUpdate, lineItems, feasibility, editCuts.complete, editCuts.cartAnswers, initialDetails, selectedLengthNum, missingAttributes, attributeError]);
 
     // Debounced dry-run check: can these line items actually be fulfilled from
     // current stock/offcuts? Reuses the real checkout deduction logic on the
@@ -195,7 +267,8 @@ const ProfileCalculator = memo(({ product, color, initialDetails, onUpdate, cart
     // the same staleness a locally-cached number could have.
     const feasibilitySeqRef = useRef(0);
     useEffect(() => {
-        if (fullQty <= 0 && halfQty <= 0 && feet <= 0) {
+        // Nothing to check, or nothing to check it against (not everything chosen yet).
+        if ((fullQty <= 0 && halfQty <= 0 && feet <= 0) || (hasVariants && !pricing.variantId)) {
             setFeasibility({ checking: false, ok: true, message: null });
             return;
         }
@@ -233,9 +306,8 @@ const ProfileCalculator = memo(({ product, color, initialDetails, onUpdate, cart
         }, 400);
 
         return () => clearTimeout(timer);
-    }, [fullQty, halfQty, feet, pricing.variantId, offcutSelection, product.id, fullLengtherror, cuterror, lineItems, editingOrderId, apiAnswersKey, editCuts.active, editCuts.complete, editCuts.sourceItemId, windowMode, checkWindowLine, cartIndex]);
+    }, [fullQty, halfQty, feet, pricing.variantId, hasVariants, offcutSelection, product.id, fullLengtherror, cuterror, lineItems, editingOrderId, apiAnswersKey, editCuts.active, editCuts.complete, editCuts.sourceItemId, windowMode, checkWindowLine, cartIndex]);
 
-    const handleExtraChange = (key, val) => setExtraSelections(prev => ({ ...prev, [key]: val }));
     const chipBtn = (active) => ({
         padding: '0.3rem 0.875rem', borderRadius: '100px', fontSize: '0.72rem', fontWeight: 700,
         cursor: 'pointer', border: '1px solid', transition: 'all 0.15s',
@@ -248,19 +320,35 @@ const ProfileCalculator = memo(({ product, color, initialDetails, onUpdate, cart
         <div>
             <EditCutPanel editCuts={editCuts} />
 
-            {/* Dynamic attribute selectors */}
-            {Object.entries(extraAttributes).length > 0 && (
-                <div style={sectionStyle}>
-                    {Object.entries(extraAttributes).map(([key, options]) => (
+            {/* Attribute selectors - colour first; see the note above the component for what starts pre-set */}
+            {(colorApplies || Object.entries(extraAttributes).length > 0) && (
+                <div style={missingAttributes.length > 0 ? { ...sectionStyle, ...missingSectionStyle } : sectionStyle}>
+                    {[...(colorApplies ? [['Color', productColors]] : []), ...Object.entries(extraAttributes)].map(([key, options]) => {
+                        const isMissing = missingAttributes.includes(key);
+                        return (
                         <div key={key} style={{ marginBottom: '0.625rem' }}>
-                            <span style={{ ...labelStyle, display: 'block', marginBottom: '0.375rem' }}>{key}</span>
+                            <span style={{ ...labelStyle, display: 'block', marginBottom: '0.375rem', ...(isMissing ? { color: '#fb923c' } : {}) }}>
+                                {key}{isPreset(key) ? '' : ' *'}{isMissing ? ' — required' : ''}
+                            </span>
                             <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.375rem' }}>
                                 {options.map(opt => (
-                                    <button key={opt} onClick={() => handleExtraChange(key, opt)} style={chipBtn(extraSelections[key] === opt)}>{opt}</button>
+                                    <button key={opt} onClick={() => handlePick(key, opt)} style={{ ...chipBtn(picks[key] === opt), ...(key === 'Color' ? { display: 'flex', alignItems: 'center', gap: '5px' } : {}) }}>
+                                        {key === 'Color' && <span style={{ width: '10px', height: '10px', borderRadius: '50%', background: getProfileColorHex(opt) || '#64748b', border: '1px solid rgba(255,255,255,0.2)', display: 'inline-block' }} />}
+                                        {opt}
+                                    </button>
                                 ))}
                             </div>
                         </div>
-                    ))}
+                        );
+                    })}
+                    {missingAttributes.length > 0 && (
+                        <p style={{ fontSize: '0.68rem', color: '#fb923c', fontWeight: 700, margin: '0.25rem 0 0' }}>
+                            Select {missingAttributes.join(' and ')} before adding.
+                        </p>
+                    )}
+                    {attributeError && (
+                        <p style={{ fontSize: '0.68rem', color: '#f87171', fontWeight: 700, margin: '0.25rem 0 0' }}>{attributeError}</p>
+                    )}
                 </div>
             )}
 
@@ -311,7 +399,7 @@ const ProfileCalculator = memo(({ product, color, initialDetails, onUpdate, cart
                     <p style={{ fontSize: '0.68rem', color: '#60a5fa', fontFamily: 'var(--font-mono)', margin: '0.375rem 0 0', textAlign: 'right' }}>KSH{pricing.priceFoot}/ft</p>
                     {cuterror && <p style={{ fontSize: '0.65rem', color: '#f87171', fontWeight: 700, margin: '4px 0 0', animation: 'pulse 1.5s ease-in-out infinite' }}>{cuterror}</p>}
 
-                    {allowOffcutSelection && product.trackOffcuts && feet > 0 && (
+                    {allowOffcutSelection && product.trackOffcuts && feet > 0 && (!hasVariants || pricing.variantId) && (
                         <div style={{ marginTop: '0.625rem', paddingTop: '0.625rem', borderTop: '1px solid rgba(255,255,255,0.06)' }}>
                             {sourcePref === 'new' && !(offcutSelection && offcutSelection.length > 0) ? (
                                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>

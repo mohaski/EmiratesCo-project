@@ -1,5 +1,5 @@
 import { useEffect } from 'react';
-import { fmtLen, fmtMm } from '../../utils/cuttingInstructionFormat';
+import { fmtLen, fmtMm, pieceNames } from '../../utils/cuttingInstructionFormat';
 import { provisionalLabel } from '../../utils/provisional';
 
 // Shared by CorrectOffcutModal (glass) and CorrectProfileOffcutModal (bars): "this source was
@@ -36,7 +36,16 @@ export function UnusedToggle({ checked, onChange, sourceLabel }) {
     );
 }
 
-/** What happens to the never-used source. `wholeUnit`: it was a new bar/sheet from stock.
+const optionRow = (chosen) => ({
+    display: 'flex', alignItems: 'flex-start', gap: '0.5rem', cursor: 'pointer', padding: '0.5rem 0.75rem', borderRadius: '0.625rem',
+    background: chosen ? 'rgba(245,158,11,0.08)' : 'transparent',
+    border: `1px solid ${chosen ? 'rgba(245,158,11,0.3)' : 'rgba(255,255,255,0.06)'}`,
+});
+const chooseFirst = { fontSize: '0.7rem', color: '#f59e0b', fontWeight: 700, margin: '0.5rem 0 0' };
+
+/** What happens to the never-used source. Nothing is chosen until the manager does (`fate`
+ * null): "still good" used to be, and pieces nobody had looked at went back to the pool.
+ * `wholeUnit`: it was a new bar/sheet from stock.
  * `parts`: the usable parts when it is damaged but partly usable (one or more). */
 export function FatePicker({ fate, setFate, parts, setParts, wholeUnit, is2d, sourceLabel }) {
     const options = [
@@ -56,11 +65,7 @@ export function FatePicker({ fate, setFate, parts, setParts, wholeUnit, is2d, so
             <span style={sectionLabel}>What happens to {sourceLabel}?</span>
             <div style={{ display: 'flex', flexDirection: 'column', gap: '0.375rem' }}>
                 {options.map(o => (
-                    <label key={o.v} style={{
-                        display: 'flex', alignItems: 'flex-start', gap: '0.5rem', cursor: 'pointer', padding: '0.5rem 0.75rem', borderRadius: '0.625rem',
-                        background: fate === o.v ? 'rgba(245,158,11,0.08)' : 'transparent',
-                        border: `1px solid ${fate === o.v ? 'rgba(245,158,11,0.3)' : 'rgba(255,255,255,0.06)'}`,
-                    }}>
+                    <label key={o.v} data-fate={o.v} style={optionRow(fate === o.v)}>
                         <input type="radio" name="source-fate" checked={fate === o.v} onChange={() => choose(o.v)}
                             style={{ marginTop: '2px', accentColor: '#f59e0b' }} />
                         <span>
@@ -70,6 +75,7 @@ export function FatePicker({ fate, setFate, parts, setParts, wholeUnit, is2d, so
                     </label>
                 ))}
             </div>
+            {!fate && <p style={chooseFirst}>Choose what happened to {sourceLabel} to continue.</p>}
             {fate === 'remeasure' && (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem', marginTop: '0.625rem' }}>
                     {parts.map((p, idx) => (
@@ -106,6 +112,44 @@ export function FatePicker({ fate, setFate, parts, setParts, wholeUnit, is2d, so
     );
 }
 
+/** What a replacement's new bar really left: asked before it is booked, nothing pre-selected.
+ * `planned` is the length the cut should leave; `answer` { planned, state, length }. */
+export function NewBarLeftover({ planned, answer, onChange }) {
+    const set = (changes) => onChange({ ...answer, planned, ...changes });
+    const tooLong = answer.state === 'measured' && parseFloat(answer.length) > planned + 0.01;
+    const options = [
+        { v: 'kept', label: `Yes — ${fmtLen(planned)} is on the rack` },
+        { v: 'measured', label: 'A shorter piece is there', hint: 'Measure it and enter its length' },
+        { v: 'none', label: 'Nothing usable is left' },
+        { v: 'not_cut', label: "The new bar hasn't been cut yet", hint: `The cutter keeps ${fmtLen(planned)} when it is` },
+    ];
+    return (
+        <div data-testid="new-bar-leftover" style={{ marginTop: '1rem' }}>
+            <span style={sectionLabel}>The new bar should leave {fmtLen(planned)}. Is it there?</span>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.375rem' }}>
+                {options.map(o => (
+                    <label key={o.v} data-leftover={o.v} style={optionRow(answer.state === o.v)}>
+                        <input type="radio" name="new-bar-leftover" checked={answer.state === o.v} onChange={() => set({ state: o.v })}
+                            style={{ marginTop: '2px', accentColor: '#f59e0b' }} />
+                        <span>
+                            <span style={{ display: 'block', fontSize: '0.8rem', color: '#e2e8f0', fontWeight: 600 }}>{o.label}</span>
+                            {o.hint && <span style={{ display: 'block', fontSize: '0.68rem', color: '#64748b' }}>{o.hint}</span>}
+                        </span>
+                    </label>
+                ))}
+            </div>
+            {answer.state === 'measured' && (
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', marginTop: '0.5rem' }}>
+                    <input type="number" min="0" step="0.01" placeholder="length" value={answer.length} style={inputStyle} autoFocus
+                        onChange={e => set({ length: e.target.value })} />
+                    <span style={{ color: '#64748b', fontSize: '0.78rem' }}>ft left{tooLong ? ` — can't be more than ${fmtLen(planned)}` : ''}</span>
+                </div>
+            )}
+            {!answer.state && <p style={chooseFirst}>Look at the rack and choose one to continue.</p>}
+        </div>
+    );
+}
+
 /** One source dropdown: the best fit, the original's usable parts, the offcuts that can cut
  * this piece (already filtered by the caller), or a new bar/sheet. Values are source tokens. */
 export function SourceSelect({ value, onChange, offcuts, newOk, newLabel, is2d }) {
@@ -129,7 +173,7 @@ export function SourceSelect({ value, onChange, offcuts, newOk, newLabel, is2d }
             ))}
             {others.map(o => (
                 <option key={o.offcutId} value={String(o.offcutId)}>
-                    Offcut #{o.offcutId} — {size(o)} (qty {o.quantity}){o.provisional?.length
+                    {pieceNames(o.piece_ids, o.offcutId)} — {size(o)} (qty {o.quantity}){o.provisional?.length
                         ? ` — provisional: ${provisionalLabel(o.provisional)} hasn't paid, the bar isn't cut yet` : ''}
                 </option>
             ))}

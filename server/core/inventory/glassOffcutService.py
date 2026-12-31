@@ -541,7 +541,7 @@ def _generate_candidates(db: Session, product: Product, variant: Optional[Varian
     # except a piece this same edit handed back as the line's own already-cut glass, which
     # must not be cut a second time from a fresh sheet.
     offcut_needs = [n for n in needs if not n.get("new_only")]
-    own_rows = _own_returned_rows(db) if len(offcut_needs) < len(needs) else set()
+    own_rows = _own_returned_rows(db) if len(offcut_needs) < len(needs) else {}
 
     for oc in offcuts:
         use_needs = needs if oc.offcutId in own_rows else offcut_needs
@@ -570,18 +570,17 @@ def _generate_candidates(db: Session, product: Product, variant: Optional[Varian
     return candidates
 
 
-def _own_returned_rows(db: Session) -> set:
-    """Pool rows holding a piece the running operation returned as a line's own already-cut
-    glass (see opContext.returned)."""
+def _own_returned_rows(db: Session, item_id: Optional[int] = None, any_item: bool = True) -> dict:
+    """{pool row: piece} for the already-cut glass the running edit handed back (see
+    OpContext.own_pieces_for): any line's by default, or only what `item_id` may call its own."""
     from core.audit.opContext import current as _current_op
 
     op = _current_op()
-    own_ids = op.returned_own_piece_ids() if op is not None else set()
-    rows = set()
-    for pid in own_ids:
+    rows = {}
+    for pid in sorted(op.own_pieces_for(item_id, any_item)) if op is not None and op.returned else ():
         piece = ledger.get_piece(db, pid)
         if piece is not None and piece.state == ledger.STATE_AVAILABLE and piece.offcut_row_id:
-            rows.add(piece.offcut_row_id)
+            rows.setdefault(piece.offcut_row_id, piece.piece_id)
     return rows
 
 
@@ -1143,7 +1142,11 @@ def _apply_candidate(db: Session, product: Product, variant: Optional[Variant], 
                 }
         # Ledger: pick which piece of this pooled row goes under the cutter, before
         # the row is decremented away and its geometry stops being readable.
-        src_piece = ledger.claim_available_piece(db, locked)
+        own = ledger.get_piece(db, candidate.get("own_piece_id"))
+        if own is not None and own.state == ledger.STATE_AVAILABLE and own.offcut_row_id == locked.offcutId:
+            src_piece = own  # the exact piece, not a same-size twin of it
+        else:
+            src_piece = ledger.claim_available_piece(db, locked)
         ledger.consume_piece(db, src_piece, item_id=item_id, cut_geom={
             "pieces": [{"width": p["width"], "height": p["height"]} for p in candidate["placed"]],
         })
@@ -1187,6 +1190,8 @@ def _apply_candidate(db: Session, product: Product, variant: Optional[Variant], 
         rem_ledger: dict = {}
         offcut_id = _upsert_glass_offcut(db, product, variant, r["width"], r["height"], status, source_item_id=item_id,
                                         pool_key=pool_key, parent_piece=src_piece, ledger_out=rem_ledger)
+        if _op is not None and src_piece is not None:
+            _op.note_own_rest(src_piece.piece_id, rem_ledger.get("piece_id"))
         remainders_created.append({
             "width": r["width"], "height": r["height"], "status": status, "x": r["x"], "y": r["y"], "offcut_id": offcut_id,
             # Identity of this exact remainder, so a reversal retires it rather than
@@ -1337,7 +1342,14 @@ def _fulfill_pool(db: Session, product: Product, variant: Optional[Variant], nee
             f"({full_w:.1f}x{full_h:.1f}mm) for product '{product.name}'"
         )
 
-    best = choose_candidate(candidates, variant, nairobi_now())
+    # An edit re-cutting glass that was already cut: this item's own pieces first, whatever the
+    # rack holds. They are the glass in the cutter's hand; cutting another offcut instead puts
+    # them back on the rack in the records only (order 984, which was a bar).
+    own_rows = _own_returned_rows(db, item_id, any_item=False)
+    own = [c for c in candidates if c["source_kind"] == "offcut" and c["source_id"] in own_rows]
+    best = choose_candidate(own or candidates, variant, nairobi_now())
+    if own:
+        best = {**best, "own_piece_id": own_rows[best["source_id"]]}
     return _apply_candidate(db, product, variant, best, item_id, pool_key)
 
 
@@ -1764,7 +1776,7 @@ def _restore_one_source(db: Session, product: Product, variant: Optional[Variant
                 # The cutter has run, so the source piece physically no longer exists. Its
                 # remainders are left alone — those are real pieces on the floor.
                 ledger.retire_piece(db, rev.source_piece, item_id=item_id,
-                                    reason=f"confirmed already cut — {rev.detail}")
+                                    reason=f"{ledger.ALREADY_CUT_REASON} — {rev.detail}")
             if rev.kind != resolver.KIND_NO_CREDIT:
                 for piece in src.get("cuts", []):
                     w, h = piece.get("width"), piece.get("height")
@@ -1879,7 +1891,7 @@ def apply_manual_glass_selection(db: Session, product: Product, variant: Optiona
     if forced_offcut_id is not None:
         candidates = [c for c in candidates if c["source_kind"] == "offcut" and c["source_id"] == forced_offcut_id]
         if not candidates:
-            raise ValueError(f"Offcut #{forced_offcut_id} doesn't fit a {cut_w_mm:.1f}x{cut_h_mm:.1f}mm cut")
+            raise ValueError(f"{ledger.row_name(db, forced_offcut_id)} doesn't fit a {cut_w_mm:.1f}x{cut_h_mm:.1f}mm cut")
 
     if not candidates:
         raise ValueError(
@@ -1945,7 +1957,7 @@ def resolve_replacement_pieces(db: Session, product: Product, variant: Optional[
             candidates = _generate_candidates(db, product, variant, needs, full_w, full_h, pool_key=pool_key)
             candidates = [c for c in candidates if c["source_kind"] == "offcut" and c["source_id"] == forced_offcut_id]
             if not candidates:
-                raise ValueError(f"Offcut #{forced_offcut_id} doesn't fit any of the corrected pieces")
+                raise ValueError(f"{ledger.row_name(db, forced_offcut_id)} doesn't fit any of the corrected pieces")
             now = nairobi_now()
             best = min(candidates, key=lambda c: _candidate_sort_key(c, variant, now))
             events_by_line = _apply_candidate(db, product, variant, best, item_id, pool_key=pool_key)
@@ -2327,7 +2339,7 @@ def rejoin_uncut_2d(db, product, variant, src, group_srcs, rev, pool_key, item_i
     # The source sheet no longer exists as one piece; its material now lives in the outputs
     # and in whatever later orders took.
     ledger.retire_piece(db, rev.source_piece, item_id=item_id,
-                        reason="not cut - uncut glass rejoined as " + ", ".join(outputs))
+                        reason=ledger.NOT_CUT_REASON + "uncut glass rejoined as " + ", ".join(outputs))
     return True
 
 

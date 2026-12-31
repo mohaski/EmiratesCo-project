@@ -20,6 +20,8 @@ async function fillLogin(p, u, pw) {
 
 (async () => {
   const ceo = await tok('qa_ceo');
+  // Section 4 changes an existing cancel PIN; the seed starts without one.
+  await api(ceo, '/settings/cancel-pin', { method: 'PUT', body: JSON.stringify({ pin: '1357', currentPassword: PW }) });
   const browser = await chromium.launch();
 
   console.log('1. Sign-in messages');

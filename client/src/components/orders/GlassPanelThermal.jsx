@@ -2,9 +2,10 @@
 // steps by stage, the pieces to tick off (numbered as on the drawing) and the leftovers.
 // Replaces the old 92px sketch for glass (CuttingInstructions still serves bars).
 import GlassPanelDiagram from './GlassPanelDiagram';
-import { StageBadge, TickBox, PendingNotice } from './GlassSheetBits';
+import { StageBadge, TickBox, PendingNotice, WholeSheetNote } from './GlassSheetBits';
 import { THERMAL_LOOK } from '../../utils/glassSheetLook';
 import { r0, stepText, pieceGroups, numRange, sourceLabel } from '../../utils/glassCutPlan';
+import { pieceName } from '../../utils/cuttingInstructionFormat';
 
 const TAPE_INNER = 278; // 302px tape minus 2x12px padding (ReceiptPage)
 
@@ -36,6 +37,7 @@ export default function GlassPanelThermal({ panel: p, total }) {
                 </div>
             )}
             {p.pendingNotice && <PendingNotice notice={p.pendingNotice} />}
+            {p.whole && <WholeSheetNote physical={p.whole} w={p.W} h={p.H} fontSize={10} />}
 
             {p.positioned ? (
                 <div style={{ margin: '4px 0 2px' }}>
@@ -78,6 +80,7 @@ export default function GlassPanelThermal({ panel: p, total }) {
                     {p.rems.map((r, i) => (
                         <div key={i} style={{ display: 'flex', gap: '6px', alignItems: 'center', marginTop: '3px', fontSize: '11px', fontWeight: 700 }}>
                             <Chip kind={r.kind} />{r0(r.w)} x {r0(r.h)}{r.unrecorded ? ' *' : ''}
+                            {r.kind === 'keep' && r.pieceId && <span>&middot; {pieceName(r.pieceId)}</span>}
                         </div>
                     ))}
                     {p.rems.some(r => r.unrecorded) && (

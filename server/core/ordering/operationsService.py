@@ -9,7 +9,8 @@ from typing import Optional
 from fastapi import HTTPException
 from sqlmodel import Session, select
 
-from entities.opJournal import STATUS_APPLIED, UNDOABLE_KINDS, StockOperation
+from entities.opJournal import (CORRECTABLE_KINDS, OP_CUT_CORRECTION, STATUS_APPLIED, UNDOABLE_KINDS,
+                                JournalEntry, StockOperation)
 from entities.orders import Order
 from loggiing import logger
 from utils import require_role
@@ -59,15 +60,31 @@ def list_order_operations(order_id: int, db: Session, current_user) -> list:
             "cut_confirmations": summary.get("cut_confirmations") or [],
             "undoes_op_id": op.undoes_op_id,
             "undone_by_op_id": op.undone_by_op_id,
+            "description": summary.get("description") or _fallback_description(db, op),
             # Advisory - the preview runs the full check.
-            "can_undo": op.kind in UNDOABLE_KINDS and op.status == STATUS_APPLIED,
+            "can_undo": (op.kind in UNDOABLE_KINDS and op.status == STATUS_APPLIED
+                         and not summary.get("made_by_undo")),
         })
     return out
 
 
+def _fallback_description(db: Session, op: StockOperation) -> Optional[str]:
+    """For a cut correction recorded before corrections described themselves: which product."""
+    if op.kind != OP_CUT_CORRECTION:
+        return None
+    from entities.orderItems import OrderItem
+    from entities.products import Product
+
+    entry = db.exec(select(JournalEntry).where(JournalEntry.op_id == op.op_id,
+                                               JournalEntry.table_name == "orderitems")).first()
+    item = db.get(OrderItem, int(entry.row_pk)) if entry is not None else None
+    product = db.get(Product, item.product_id) if item is not None else None
+    return product.name if product is not None else None
+
+
 def _refusal(e: undo_engine.UndoRefused):
     return {"undoable": False, "reasons": e.reasons, "lines": [], "items_added": [],
-            "items_removed": [], "money_note": None}
+            "items_removed": [], "money_note": None, "moves": []}
 
 
 def preview_undo(op_id: str, db: Session, current_user) -> dict:
@@ -104,7 +121,7 @@ def undo(op_id: str, pin: str, reason: str, db: Session, current_user, money_han
         logger.error(f"undo of {op_id} failed: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail="Something went wrong while undoing the change.")
     logger.info(f"operation {op_id} undone by {current_user.userId}: {reason}")
-    return {"undo_op_id": row.op_id}
+    return {"undo_op_id": row.op_id, "moves": (row.summary or {}).get("moves") or []}
 
 
 def correction_plan(op_id: str, db: Session, current_user) -> dict:
@@ -117,7 +134,7 @@ def correction_plan(op_id: str, db: Session, current_user) -> dict:
 
     require_role(UNDO_ROLES, current_user)
     target = _op_or_404(db, op_id)
-    if target.kind not in UNDOABLE_KINDS:
+    if target.kind not in CORRECTABLE_KINDS:
         raise HTTPException(status_code=400, detail="Only order edits and cancellations have cut answers to correct.")
     previous = {c.get("line_ref"): c for c in (target.summary or {}).get("cut_confirmations") or []}
 
@@ -143,6 +160,7 @@ def correction_plan(op_id: str, db: Session, current_user) -> dict:
                 "physicalState": prev.get("physical_state"),
                 "resolution": prev.get("resolution"),
                 "laterCuts": prev.get("later_cuts") or {},
+                "reportsWrong": prev.get("reports_wrong") or [],
             }
         plan["can_edit"] = True
         plan["can_cancel"] = True
@@ -164,7 +182,7 @@ def preview_correction(op_id: str, cut_confirmations: dict, db: Session, current
     except HTTPException as e:
         detail = e.detail if isinstance(e.detail, str) else (e.detail or {}).get("message", "Refused")
         return {"undoable": False, "reasons": [detail], "lines": [], "items_added": [],
-                "items_removed": [], "money_note": None}
+                "items_removed": [], "money_note": None, "moves": []}
     return {"undoable": True, "reasons": [], **effects}
 
 

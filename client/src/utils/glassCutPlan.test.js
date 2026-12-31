@@ -1,7 +1,7 @@
 // Run with `npm test` (Node's built-in test runner, no extra packages).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { buildGlassPlan, paginateGlassSheet, stepText, leftoverText, pieceRanges, numRange, diagramBoxMm, textLines, SHEET } from './glassCutPlan.js';
+import { buildGlassPlan, paginateGlassSheet, stepText, leftoverText, pieceRanges, numRange, sourceLabel, diagramBoxMm, textLines, SHEET } from './glassCutPlan.js';
 import { order370, order211, order229, order161 } from './glassCutPlan.fixtures.js';
 
 const area = (r) => r.w * r.h;
@@ -158,4 +158,39 @@ test('card drawings never take more height than the card leaves them', () => {
             }
         }
     }
+});
+
+test('sources and kept leftovers go by the piece number', () => {
+    const plan = buildGlassPlan(order229);
+    const p = plan.panels.find(x => !x.dep);
+    Object.assign(p, { source: 'offcut', offcutId: 500, sourcePieceId: 41200 });
+    assert.equal(sourceLabel(p), 'Piece #41200');
+    assert.equal(sourceLabel({ ...p, sourcePieceId: null }), 'Offcut #500');
+    p.rems = [{ w: 600, h: 400, kind: 'keep', pieceId: 41201 }, { w: 90, h: 400, kind: 'waste', pieceId: 41202 }];
+    assert.equal(leftoverText(p), 'KEEP 600×400 #41201 · WASTE 90×400');
+});
+
+test('a part of an uncut sheet: says so, keeps the order of cutting, and has room for the note', () => {
+    const whole = { kind: 'new_sheet', width: 2440, height: 1830, piece_id: null, because_order_no: 370,
+        keep: [{ width: 800, height: 1830, piece_id: 502, status: 'available' }, { width: 640, height: 1830, piece_id: 503, status: 'available' }] };
+    const cut = (w, h) => [{ width: w, height: h, x: 0, y: 0 }];
+    const line = (label, src) => ({ label, qty: 1, offcut_sources: [{ source: 'offcut', offcut_id: 1, owns_consumption: true, ...src }] });
+    const items = [{ name: 'Clear', details: { lineItems: [
+        // Recorded on the part the second line's panel takes off the sheet: comes after it.
+        line('800x900', { source_piece_id: 502, offcut_width: 800, offcut_height: 1830, cuts: cut(800, 900), remainders_created: [{ width: 800, height: 930, x: 0, y: 900, status: 'available', piece_id: 510 }] }),
+        line('1000x1830', { source_piece_id: 501, offcut_width: 1000, offcut_height: 1830, cuts: cut(1000, 1830), remainders_created: [], physical: whole }),
+    ] } }];
+    const plan = buildGlassPlan(items);
+    const [first, second] = plan.panels;
+    assert.equal(sourceLabel(first), 'Part of new sheet');
+    assert.equal(second.dep, first);
+    assert.equal(sourceLabel(second), 'KEEP from P1');
+    const box = (p, size) => { p.size = size; return diagramBoxMm(p).h; };
+    for (const size of ['M', 'L', 'XL']) {
+        const bare = { ...first, whole: null };
+        assert.ok(box(first, size) < box(bare, size), `${size}: the note takes its room from the drawing`);
+        assert.ok(textLines(first, size) > textLines(bare, size));
+    }
+    paginateGlassSheet(plan);
+    assert.ok(plan.panels.every(p => p.page));
 });

@@ -1,12 +1,12 @@
 import { useEffect, useState } from 'react';
 import { extractErrorMessage } from '../../utils/toast';
+import VariantPicker from './VariantPicker';
+import { variantLabel } from '../../utils/variantOrder';
 
 const rowInput = {
     background: 'rgba(255,255,255,0.05)', border: '1px solid rgba(255,255,255,0.1)', borderRadius: '6px',
     color: '#e2e8f0', fontSize: '0.82rem', padding: '5px 8px', outline: 'none', fontFamily: 'var(--font-mono)',
 };
-
-const getVariantLabel = v => v.name || Object.values(v.attributes || {}).join(' - ');
 
 const emptyRow = (hasDimensions) => hasDimensions
     ? { width: '', height: '', quantity: '1' }
@@ -28,7 +28,10 @@ export default function AddOffcutsModal({ isOpen, onClose, product, onSubmit }) 
 
     useEffect(() => {
         if (isOpen) {
-            setSelectedVariantId(variants[0]?.id ?? null);
+            // Chosen by hand - it used to start on whichever variant the server listed first,
+            // and pieces went into the wrong colour/length unnoticed. A product with a single
+            // variant has nothing to choose.
+            setSelectedVariantId(variants.length === 1 ? variants[0].id : null);
             setRows([emptyRow(hasDimensions)]);
             setError('');
         }
@@ -50,7 +53,8 @@ export default function AddOffcutsModal({ isOpen, onClose, product, onSubmit }) 
             : parseFloat(r.length) > 0;
     };
     const validRows = rows.filter(isRowValid);
-    const canSubmit = !submitting && rows.length > 0 && validRows.length === rows.length && (variants.length === 0 || selectedVariantId != null);
+    const selectedVariant = variants.find(v => v.id === selectedVariantId) || null;
+    const canSubmit = !submitting && rows.length > 0 && validRows.length === rows.length && (variants.length === 0 || !!selectedVariant);
 
     const handleSubmit = async () => {
         if (!canSubmit) return;
@@ -106,20 +110,21 @@ export default function AddOffcutsModal({ isOpen, onClose, product, onSubmit }) 
                     {/* Variant selector */}
                     {variants.length > 0 && (
                         <div style={{ marginBottom: '1.5rem' }}>
-                            <label style={{ fontSize: '0.65rem', fontWeight: 700, color: '#475569', letterSpacing: '0.08em', textTransform: 'uppercase', display: 'block', marginBottom: '0.625rem' }}>
-                                Select Variant
+                            <label style={{ fontSize: '0.65rem', fontWeight: 700, color: selectedVariant ? '#475569' : '#fb923c', letterSpacing: '0.08em', textTransform: 'uppercase', display: 'block', marginBottom: '0.625rem' }}>
+                                Select Variant{selectedVariant ? '' : ' *'}
                             </label>
-                            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(110px, 1fr))', gap: '0.5rem' }}>
-                                {variants.map(v => (
-                                    <button key={v.id} onClick={() => setSelectedVariantId(v.id)} style={{
-                                        padding: '0.625rem', borderRadius: '0.625rem', cursor: 'pointer', transition: 'all 0.15s', textAlign: 'center',
-                                        background: selectedVariantId === v.id ? 'linear-gradient(135deg, #06b6d4, #3b82f6)' : 'rgba(255,255,255,0.05)',
-                                        border: `1px solid ${selectedVariantId === v.id ? 'rgba(6,182,212,0.5)' : 'rgba(255,255,255,0.08)'}`,
-                                        color: selectedVariantId === v.id ? '#fff' : '#64748b',
-                                        fontSize: '0.78rem', fontWeight: 700,
-                                    }}>{getVariantLabel(v)}</button>
-                                ))}
-                            </div>
+                            <VariantPicker
+                                product={product}
+                                isSelected={v => v.id === selectedVariantId}
+                                onSelect={v => setSelectedVariantId(v.id)}
+                                accent={['#06b6d4', '#3b82f6']}
+                                minCard={110}
+                            />
+                            <p role={selectedVariant ? undefined : 'alert'} style={{ fontSize: '0.75rem', marginTop: '0.625rem', fontWeight: 600, color: selectedVariant ? '#94a3b8' : '#fb923c' }}>
+                                {selectedVariant
+                                    ? <>Adding to: <span style={{ color: '#e2e8f0' }}>{variantLabel(selectedVariant)}</span></>
+                                    : 'Pick the variant these pieces are from.'}
+                            </p>
                         </div>
                     )}
 

@@ -1,5 +1,5 @@
 from pydantic import BaseModel
-from typing import Optional, List, Dict, Any, Union
+from typing import Optional, List, Dict, Any, Literal, Union
 from uuid import UUID
 
 class OrderItemRequest(BaseModel):
@@ -67,6 +67,8 @@ class OrderResponse(BaseModel):
     items: List["OrderItemResponse"] = []
     # Latest change to the order (a stock operation id, or "none"); see OrderEditRequest.
     version: Optional[str] = None
+    # When a worksheet printed at the sale went out of date, while cuts are still to be made.
+    worksheetChangedAt: Optional[str] = None
 
 class OrderUpdateRequest(BaseModel):
     amountPaid: Optional[float] = None
@@ -218,6 +220,13 @@ class CorrectOffcutResponse(BaseModel):
     after: List[Dict[str, Any]]
     replacement_events: List[Dict[str, Any]] = []
 
+class NewBarLeftover(BaseModel):
+    """What the manager saw on the rack after a correction re-supplied a cut from a NEW bar.
+    That leftover used to be booked from arithmetic alone, and one in six was never found."""
+    state: Literal["kept", "measured", "none", "not_cut"]   # not_cut: booked as planned, for the cutter
+    length: Optional[float] = None    # measured: what is really left
+    planned: Optional[float] = None   # what the screen showed; refused if the replacement changed since
+
 class CorrectProfileOffcutRequest(BaseModel):
     """Payload for correcting a single 1D (bar/profile) offcut_sources entry —
     the 1D analogue of CorrectOffcutRequest. new_remainder_length always
@@ -243,6 +252,8 @@ class CorrectProfileOffcutRequest(BaseModel):
     force_new_source: bool = False
     use_original: bool = False
     original_part: int = 0
+    # Only when the replacement comes from a new bar that leaves something.
+    new_bar_leftover: Optional[NewBarLeftover] = None
     # The event as the screen showed it; refused (409) if it has changed. Optional.
     expected_event: Optional[Dict[str, Any]] = None
 
@@ -260,24 +271,33 @@ class MarkCuttingDoneRequest(BaseModel):
 class MarkCuttingDoneResponse(BaseModel):
     updated: List[int]
 
+class CuttingQueueCount(BaseModel):
+    """Orders waiting for a cutting report. `old`: too old to ask the cutter about."""
+    recent: int
+    old: int
+
 class PendingCuttingItem(BaseModel):
     """One still-pending item within a PendingCuttingOrder row."""
     itemId: int
+    productId: Optional[int] = None
+    variantId: Optional[int] = None
     productName: str
     details: Optional[Dict[str, Any]] = None
 
 class PendingCuttingOrder(BaseModel):
-    """One row on the cutting queue — a whole order carrying 1+ items still
-    awaiting a cutting report. The queue is checked off order-by-order, not
-    item-by-item (see mark_cutting_complete_for_orders_batch)."""
+    """One row on the cutting queue — an order with the items of it still
+    awaiting a cutting report."""
     orderId: int
     orderNo: Optional[int] = None
     customerName: Optional[str] = None
+    createdAt: Optional[str] = None
+    waitingSince: Optional[str] = None  # later than createdAt when an edit gave it a new cut
+    old: bool = False  # orderService._cut_queue_cutoff: may be cleared unconfirmed
+    worksheetChangedAt: Optional[str] = None  # as on OrderResponse
     items: List[PendingCuttingItem] = []
 
 class MarkOrdersCuttingDoneRequest(BaseModel):
-    """Order-queue batch report: mark every still-pending item across the given
-    orders as cut, and each order itself as completed."""
+    """Cutting-queue report: the given orders' pending items (or only `item_ids`) are cut."""
     order_ids: List[int]
     # The items the queue was showing. When given, only these are marked — an item added to
     # an order (by an edit on another device) after the queue loaded stays pending. Optional
@@ -322,12 +342,17 @@ class LaterCut(BaseModel):
     """A cut a LATER order made from the same bar/sheet as a line being reversed. The
     operator is asked whether it has been made too: it decides the cutting instruction for
     what comes back, and a "yes" marks that order's item as cut."""
-    item_id: int
+    item_id: Optional[int] = None   # None: made by an early correction that didn't record its item
     order_id: Optional[int] = None
+    order_no: Optional[int] = None  # the number people know the order by
+    in_window: bool = False         # an open sale: not cut before it is paid for
     customer_name: Optional[str] = None
     product_name: Optional[str] = None
     cut: Optional[str] = None
     default_state: str
+    # When that order's cut was reported. "Not cut" then needs `reportsWrong` in the answer.
+    reported_at: Optional[str] = None
+    not_cut_refused: Optional[str] = None  # as on ReversalPlanLine
     piece_id: Optional[int] = None
 
 
@@ -363,6 +388,10 @@ class ReversalPlanLine(BaseModel):
     later_cuts: List[LaterCut] = []
     # What comes back for each answer, in pieces - e.g. {"not_cut": ["13.00 (6.00 + 7.00)"]}.
     returns: Dict[str, List[str]] = {}
+    # When this item's own cutting was reported. "Not cut" then needs `reportsWrong` too.
+    reported_at: Optional[str] = None
+    # Set when "not cut" can't be the answer: a correction already recorded the cut as made.
+    not_cut_refused: Optional[str] = None
     # Correction screen only: what was answered for this line originally.
     previous_answer: Optional[Dict[str, Any]] = None
 
@@ -422,6 +451,8 @@ class OrderOperation(BaseModel):
     cut_confirmations: List[Dict[str, Any]] = []
     undoes_op_id: Optional[str] = None
     undone_by_op_id: Optional[str] = None
+    # What a cut correction did ("Clear 5mm: leftover 600x400mm -> 600x500mm"); None otherwise.
+    description: Optional[str] = None
     can_undo: bool = False
 
 
@@ -452,6 +483,9 @@ class UndoPreviewResponse(BaseModel):
     money_note: Optional[str] = None
     # Money the change being undone recorded (+ collected, - refunded); 0 when none.
     money_moved: float = 0.0
+    # Undoing a cut correction: later orders moved off material it had put back, each
+    # {order_id, order_no, op_id, already_cut, text}.
+    moves: List[Dict[str, Any]] = []
 
 
 

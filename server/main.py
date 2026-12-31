@@ -27,7 +27,6 @@ from core.messaging.controller import router as messaging_router
 from core.invoices.controller import router as invoices_router
 from core.settings.controller import router as settings_router
 from core.tools.controller import router as tools_router
-from core.failover.controller import router as failover_router
 from ws.router import router as ws_router
 
 # ── Logging Setup ────────────────────────────────────────────────────────────
@@ -53,36 +52,22 @@ WINDOW_SWEEP_SECONDS = 30
 async def _expire_idle_windows_forever():
     """Release sale windows idle past their 15 minutes (core/ordering/windowService.py),
     so a closed tab or a crashed till never keeps stock locked away. Runs in a worker
-    thread: releasing a window takes row locks and runs the stock engines.
-
-    Skipped while a failover push/receive is running: a receive rebuilds the database
-    with pg_restore --clean, and giving stock back into a half-restored database would
-    corrupt it. Windows that arrive with the restored data expire on a later sweep."""
+    thread: releasing a window takes row locks and runs the stock engines."""
+    from core.ordering.windowService import drain_handover_notices, expire_idle_windows
     from ws.manager import manager
 
     while True:
         try:
             await asyncio.sleep(WINDOW_SWEEP_SECONDS)
-            if await asyncio.to_thread(sweep_idle_windows_once):
+            if await asyncio.to_thread(expire_idle_windows):
                 await manager.broadcast("products_updated")
                 await manager.broadcast("windows_updated")
-                from core.ordering.windowService import drain_handover_notices
                 for notice in drain_handover_notices():
                     await manager.broadcast("bar_handed_over", notice)
         except asyncio.CancelledError:
             raise
         except Exception as e:  # never let one bad sweep stop the sweeper
             logger.error(f"Sale window sweeper failed: {e}", exc_info=True)
-
-
-def sweep_idle_windows_once() -> int:
-    """One sweep; 0 without touching anything while a failover push/receive holds its lock."""
-    from core.ordering.windowService import expire_idle_windows
-    from core.failover.service import _operation_lock
-
-    if _operation_lock.locked():
-        return 0
-    return expire_idle_windows()
 
 # ── App Instance ─────────────────────────────────────────────────────────────
 app = FastAPI(
@@ -158,7 +143,6 @@ app.include_router(users_router)
 app.include_router(messaging_router)
 app.include_router(settings_router)
 app.include_router(tools_router)
-app.include_router(failover_router)
 app.include_router(ws_router)
 
 # ── Utility Endpoints ─────────────────────────────────────────────────────────

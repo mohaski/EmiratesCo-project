@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react';
-import { lineAnswered, answersPayload } from '../../utils/cutAnswers';
+import { answersPayload, disputesOwnReport, disputesReport, lineAnswered, withLaterCut, withLineAnswer, withOwnCut, withReportWrong } from '../../utils/cutAnswers';
+import { shopDay } from '../../utils/dates';
 
 /**
  * Confirm, one cut line at a time, whether the cutting has physically been done - and, when
@@ -12,7 +13,10 @@ import { lineAnswered, answersPayload } from '../../utils/cutAnswers';
  *
  * Fed by the reversal plan (GET/POST /orders/{id}/reversal-plan). Produces the
  * `cutConfirmations` payload the edit and cancel endpoints take:
- *   { "<line_ref>": { physicalState, resolution, laterCuts: { "<item_id>": state } } }
+ *   { "<line_ref>": { physicalState, resolution, laterCuts: { "<item_id>": state }, reportsWrong } }
+ *
+ * What is on record is shown beside each question ("reported cut on 9 October"), and "Not cut"
+ * against a report has to be confirmed. Another order's cut then goes back on the queue.
  *
  * `CutQuestions` is the same list without the dialog, used inside the calculators (edit
  * mode) and the Correct-answers dialog.
@@ -75,22 +79,24 @@ function ChainView({ chain }) {
     );
 }
 
-function StateButtons({ states, value, onPick, small = false }) {
+function StateButtons({ states, value, onPick, small = false, disabled = null }) {
     return (
         <div style={{ display: 'flex', gap: '0.5rem' }}>
             {states.map(s => {
                 const active = value === s.id;
+                const off = disabled === s.id;
                 return (
                     <button
                         key={s.id}
                         type="button"
                         data-state={s.id}
+                        disabled={off}
                         onClick={() => onPick(s.id)}
                         style={{
                             flex: 1, display: 'flex', flexDirection: small ? 'row' : 'column', alignItems: 'center',
                             justifyContent: 'center', gap: '0.25rem',
-                            padding: small ? '0.35rem 0.375rem' : '0.5rem 0.375rem', borderRadius: '0.75rem', cursor: 'pointer',
-                            border: active ? `1px solid ${s.color}80` : '1px solid rgba(255,255,255,0.08)',
+                            padding: small ? '0.35rem 0.375rem' : '0.5rem 0.375rem', borderRadius: '0.75rem', cursor: off ? 'not-allowed' : 'pointer',
+                            opacity: off ? 0.35 : 1, border: active ? `1px solid ${s.color}80` : '1px solid rgba(255,255,255,0.08)',
                             background: active ? `${s.color}1f` : 'rgba(255,255,255,0.03)',
                             color: active ? s.color : '#64748b', transition: 'all 0.15s ease',
                         }}
@@ -104,18 +110,63 @@ function StateButtons({ states, value, onPick, small = false }) {
     );
 }
 
+const cutOrder = lc => (lc.in_window ? 'an open sale (not cut yet)' : lc.order_no ?? lc.order_id ? `order #${lc.order_no ?? lc.order_id}` : 'another order');
+
+const note = { fontSize: '0.7rem', color: '#fbbf24', lineHeight: 1.5 };
+
+/** "Not cut" goes against a cutting report: only taken once that report is confirmed wrong. */
+function ReportWrong({ own = false, children, onConfirm }) {
+    const id = own ? 'own-report-wrong' : 'report-wrong';
+    return (
+        <div data-testid={id} style={{ ...note, padding: '0.5rem 0.75rem', borderRadius: '0.75rem', background: 'rgba(245,158,11,0.1)', border: '1px solid rgba(245,158,11,0.3)' }}>
+            {children}
+            <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', marginTop: '0.5rem' }}>
+                <button type="button" data-testid={`confirm-${id}`} onClick={onConfirm} style={{
+                    padding: '0.4rem 0.75rem', borderRadius: '0.625rem', border: '1px solid rgba(245,158,11,0.5)', background: 'rgba(245,158,11,0.18)',
+                    color: '#fbbf24', fontWeight: 700, fontSize: '0.7rem', cursor: 'pointer',
+                }}>The report was wrong, it is not cut</button>
+            </div>
+        </div>
+    );
+}
+
+/** One later order's cut from the same bar or sheet: was it made? */
+function LaterCut({ lc, is2D, answer, onAnswer }) {
+    const id = String(lc.item_id);
+    const disputed = disputesReport(lc, answer);
+    const confirmed = !disputed && lc.reported_at && answer?.laterCuts?.[id] === 'not_cut';
+    return (
+        <div data-later-cut={lc.item_id} style={{ display: 'flex', flexDirection: 'column', gap: '0.375rem', paddingTop: '0.375rem', borderTop: '1px dashed rgba(255,255,255,0.06)' }}>
+            <span style={{ ...microLabel, color: '#b45309' }}>
+                Later cut from the same {is2D ? 'sheet' : 'bar'}: {cutOrder(lc)}{lc.customer_name ? ` ${lc.customer_name}` : ''} - {lc.cut}. Was it made?
+            </span>
+            {lc.reported_at && (
+                <span data-testid="later-reported" style={{ fontSize: '0.7rem', color: '#94a3b8' }}>
+                    Reported cut on {shopDay(lc.reported_at)}.
+                </span>
+            )}
+            <StateButtons small states={LATER_STATES} value={answer?.laterCuts?.[id]} disabled={lc.not_cut_refused ? 'not_cut' : null}
+                onPick={state => onAnswer(withLaterCut(answer, id, state))} />
+            {lc.not_cut_refused && <span style={note}>&quot;Not cut&quot; can&apos;t be chosen: {lc.not_cut_refused}.</span>}
+            {disputed && (
+                <ReportWrong onConfirm={() => onAnswer(withReportWrong(answer, id))}>
+                    {cutOrder(lc).replace(/^./, c => c.toUpperCase())} was reported cut on {shopDay(lc.reported_at)}. If that report was wrong, the order goes back on the Cutting Queue.
+                </ReportWrong>
+            )}
+            {confirmed && <span style={note}>The report is set aside: {cutOrder(lc)} goes back on the Cutting Queue.</span>}
+        </div>
+    );
+}
+
 export function LineRow({ line, answer, onAnswer, expanded, onToggle, sheetMates = [], showDefault = true }) {
-    // showDefault=false (cancel): nothing looks chosen until the operator chooses it.
-    const state = answer?.physicalState ?? (!showDefault || line.requires_explicit_answer ? null : line.default_physical_state);
+    // showDefault=false (cancel, edit): nothing looks chosen until the operator chooses it.
+    const given = answer?.physicalState === 'not_cut' && line.not_cut_refused ? null : answer?.physicalState;
+    const state = given ?? (!showDefault || line.requires_explicit_answer ? null : line.default_physical_state);
     const meta = stateMeta(state);
     const answered = lineAnswered(line, answer);
+    const disputed = disputesOwnReport(line, answer);
     const laterCuts = line.later_cuts || [];
     const returns = line.returns || {};
-    const setLater = (itemId, value) => onAnswer({
-        physicalState: answer?.physicalState ?? null,
-        resolution: answer?.resolution ?? null,
-        laterCuts: { ...(answer?.laterCuts || {}), [String(itemId)]: value },
-    });
 
     return (
         <div data-line-ref={line.line_ref} style={{ ...card, overflow: 'hidden', borderColor: answered ? 'rgba(255,255,255,0.07)' : 'rgba(245,158,11,0.3)' }}>
@@ -161,15 +212,28 @@ export function LineRow({ line, answer, onAnswer, expanded, onToggle, sheetMates
                     <ChainView chain={line.chain} />
 
                     <span style={microLabel}>This cut ({line.cut_description}) - was it made?</span>
+                    {line.reported_at && (
+                        <span data-testid="own-reported" style={{ fontSize: '0.7rem', color: '#94a3b8' }}>Reported cut on {shopDay(line.reported_at)}.</span>
+                    )}
                     <StateButtons
                         states={PHYSICAL_STATES}
                         value={state}
-                        onPick={id => onAnswer({
-                            physicalState: id,
-                            resolution: id === 'already_cut' ? (line.default_resolution || 'return_to_pool') : null,
-                            laterCuts: { ...(answer?.laterCuts || {}) },
-                        })}
+                        disabled={line.not_cut_refused ? 'not_cut' : null}
+                        onPick={id => onAnswer(withOwnCut(line, answer, id))}
                     />
+                    {line.not_cut_refused && (
+                        <div data-testid="not-cut-refused" style={{ fontSize: '0.7rem', color: '#fbbf24' }}>
+                            &quot;Not cut&quot; can&apos;t be chosen: {line.not_cut_refused}.
+                        </div>
+                    )}
+                    {disputed && (
+                        <ReportWrong own onConfirm={() => onAnswer(withReportWrong(answer, line.item_id))}>
+                            This goes against the report of {shopDay(line.reported_at)}. If the cut was made, choose &quot;Already cut&quot;. &quot;Not cut&quot; puts the material back in stock as if it was never touched.
+                        </ReportWrong>
+                    )}
+                    {state === 'not_cut' && line.reported_at && !disputed && (
+                        <span data-testid="own-report-set-aside" style={note}>The report is set aside: this cut was not made.</span>
+                    )}
                     {state && returns[state]?.length > 0 && (
                         <div style={{ fontSize: '0.7rem', color: '#94a3b8' }}>
                             <span style={{ color: '#475569' }}>Comes back: </span>
@@ -178,13 +242,7 @@ export function LineRow({ line, answer, onAnswer, expanded, onToggle, sheetMates
                     )}
 
                     {laterCuts.map(lc => (
-                        <div key={lc.item_id} data-later-cut={lc.item_id} style={{ display: 'flex', flexDirection: 'column', gap: '0.375rem', paddingTop: '0.375rem', borderTop: '1px dashed rgba(255,255,255,0.06)' }}>
-                            <span style={{ ...microLabel, color: '#b45309' }}>
-                                Later cut from the same {line.is_2d ? 'sheet' : 'bar'}: {lc.in_window ? 'an open sale (not cut yet)' : `order #${lc.order_no ?? lc.order_id}`}{lc.customer_name ? ` ${lc.customer_name}` : ''} - {lc.cut}. Was it made?
-                            </span>
-                            <StateButtons small states={LATER_STATES} value={answer?.laterCuts?.[String(lc.item_id)]}
-                                onPick={id => setLater(lc.item_id, id)} />
-                        </div>
+                        <LaterCut key={lc.item_id} lc={lc} is2D={line.is_2d} answer={answer} onAnswer={onAnswer} />
                     ))}
                 </div>
             )}
@@ -200,28 +258,7 @@ export function CutQuestions({ lines, answers, onChange, initiallyExpanded = 'fi
         return first ? first.line_ref : null;
     });
 
-    // Lines cut from the same physical sheet (same sheet_group) are one piece of glass, so
-    // they take ONE cut/not-cut answer: answering any of them answers all.
-    const setAnswer = (ref, value) => {
-        const group = lines.find(l => l.line_ref === ref)?.sheet_group;
-        const next = { ...(answers || {}) };
-        if (!group) {
-            next[ref] = value;
-        } else {
-            lines.filter(l => l.sheet_group === group).forEach(l => {
-                const prev = next[l.line_ref] || {};
-                next[l.line_ref] = {
-                    ...prev,
-                    physicalState: value.physicalState,
-                    resolution: value.physicalState === 'already_cut'
-                        ? (l.line_ref === ref ? value.resolution : (l.default_resolution || 'return_to_pool'))
-                        : null,
-                    laterCuts: l.line_ref === ref ? value.laterCuts : { ...(prev.laterCuts || {}), ...(value.laterCuts || {}) },
-                };
-            });
-        }
-        onChange(next);
-    };
+    const setAnswer = (ref, value) => onChange(withLineAnswer(lines, answers, ref, value));
 
     const sheetMates = ref => {
         const group = lines.find(l => l.line_ref === ref)?.sheet_group;
@@ -248,7 +285,7 @@ export function CutQuestions({ lines, answers, onChange, initiallyExpanded = 'fi
 }
 
 // requireAnswers: every line must be answered by the operator - nothing is taken on trust from
-// its default (cancelling an order, like an edit's cut questions).
+// its default (cancelling an order, and an edit's cut questions).
 export default function ResolveCutsModal({ plan, onClose, onConfirm, actionLabel = 'Continue', notice = null, initialAnswers = null, requireAnswers = false }) {
     // Lines an edit leaves untouched come back flagged will_reverse:false - their material
     // never moves, so asking about them would be noise.
@@ -335,7 +372,7 @@ export default function ResolveCutsModal({ plan, onClose, onConfirm, actionLabel
                 }}>
                     {requireAnswers && !canSubmit && (
                         <p data-testid="answers-required" style={{ margin: 0, fontSize: '0.72rem', color: '#f59e0b', fontWeight: 700 }}>
-                            Choose "Not cut" or "Already cut" for every line to continue.
+                            Answer every question above to continue.
                         </p>
                     )}
                     <div style={{ display: 'flex', gap: '0.625rem' }}>

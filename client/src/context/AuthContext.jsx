@@ -29,7 +29,7 @@ export const AuthProvider = ({ children }) => {
   const [user, setUser] = useState(null);
   const [loading, setLoading] = useState(true);
   // The server couldn't be reached while checking a saved session (network down, server
-  // restarting during a failover switch). Not a reason to sign the till out.
+  // restarting). Not a reason to sign the till out.
   const [unreachable, setUnreachable] = useState(false);
   const retryRef = useRef({ timer: null, delay: 3000 });
 

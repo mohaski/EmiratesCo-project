@@ -8,7 +8,10 @@ import { parseServerDate } from '../../utils/dates';
  * Every recorded change to an order, and the two ways to fix a mistaken one (managers, CEO):
  *
  *   Undo               reverses the change exactly - stock, offcuts, items, totals - using the
- *                      operation journal. Money that changed hands stays recorded.
+ *                      operation journal. Money that changed hands stays recorded. Also undoes a
+ *                      cutting correction; when a piece that correction put back has since been
+ *                      given to another order, that order is moved onto other material (its own
+ *                      cutting correction, listed in the preview and on that order).
  *   Correct answers    for an edit/cancel whose cut questions were answered wrongly: undoes it
  *                      and runs it again with the corrected answers, in one step. The result is
  *                      what the right answers would have given in the first place.
@@ -56,7 +59,8 @@ function Effects({ preview }) {
             </div>
         );
     }
-    const empty = !preview.lines.length && !preview.items_added.length && !preview.items_removed.length;
+    const moves = preview.moves || [];
+    const empty = !preview.lines.length && !preview.items_added.length && !preview.items_removed.length && !moves.length;
     return (
         <div data-testid="undo-effects" style={{ ...box, padding: '0.75rem' }}>
             <p style={{ margin: '0 0 0.375rem', fontSize: '0.72rem', fontWeight: 800, color: '#94a3b8' }}>WHAT WILL HAPPEN</p>
@@ -65,6 +69,16 @@ function Effects({ preview }) {
             {preview.items_removed.length > 0 && <p style={{ margin: '0.15rem 0', fontSize: '0.76rem', color: '#e2e8f0' }}>• Items restored: {preview.items_removed.join(', ')}</p>}
             {preview.items_added.length > 0 && <p style={{ margin: '0.15rem 0', fontSize: '0.76rem', color: '#e2e8f0' }}>• Items rebuilt: {preview.items_added.join(', ')}</p>}
             {preview.money_note && <p style={{ margin: '0.375rem 0 0', fontSize: '0.74rem', color: '#fbbf24' }}>{preview.money_note}</p>}
+            {moves.length > 0 && (
+                <div data-testid="undo-moves" style={{ marginTop: '0.5rem', paddingTop: '0.5rem', borderTop: '1px solid rgba(255,255,255,0.07)' }}>
+                    <p style={{ margin: '0 0 0.25rem', fontSize: '0.72rem', fontWeight: 800, color: '#fbbf24' }}>OTHER ORDERS THAT MOVE</p>
+                    {moves.map((m, i) => (
+                        <p key={i} data-already-cut={m.already_cut ? 'true' : 'false'} style={{ margin: '0.15rem 0', fontSize: '0.76rem', color: m.already_cut ? '#fbbf24' : '#e2e8f0' }}>
+                            {m.already_cut ? '⚠️' : '•'} {m.text}
+                        </p>
+                    ))}
+                </div>
+            )}
         </div>
     );
 }
@@ -110,8 +124,9 @@ export function UndoDialog({ op, onClose, onDone }) {
     const submit = async () => {
         setBusy(true); setError(null);
         try {
-            await api.orderService.undoOperation(op.op_id, pin, reason, moved ? moneyHandled : null);
-            onDone?.(`${KIND_LABEL[op.kind] || 'Change'} undone`);
+            const res = await api.orderService.undoOperation(op.op_id, pin, reason, moved ? moneyHandled : null);
+            const n = res?.moves?.length || 0;
+            onDone?.(`${KIND_LABEL[op.kind] || 'Change'} undone${n ? ` - ${n} other order${n > 1 ? 's' : ''} moved onto other material` : ''}`);
         } catch (e) { setError(errorText(e)); } finally { setBusy(false); }
     };
     // Money the change recorded as moving (+ collected, - refunded). Whether it really
@@ -164,7 +179,7 @@ export function CorrectDialog({ op, onClose, onDone }) {
             const seed = {};
             lines.forEach(l => {
                 const prev = l.previous_answer || {};
-                if (prev.physicalState) seed[l.line_ref] = { physicalState: prev.physicalState, resolution: prev.resolution, laterCuts: prev.laterCuts || {} };
+                if (prev.physicalState) seed[l.line_ref] = { physicalState: prev.physicalState, resolution: prev.resolution, laterCuts: prev.laterCuts || {}, reportsWrong: prev.reportsWrong || [] };
             });
             setAnswers(seed);
             setPlan({ ...p, lines });
@@ -214,20 +229,27 @@ function answerText(c) {
     return `${c.product || 'Item'} ${c.cut}: ${s}${later.length ? ` · later cuts: ${later.join(', ')}` : ''}`;
 }
 
-export default function OrderChanges({ orderId, onChanged, notify }) {
+// `version`: the page bumps it whenever it reloads the order (a correction, cancel or cutting
+// report made elsewhere on the page, or an update from another device) - the list reloads too.
+export default function OrderChanges({ orderId, version, onChanged, notify }) {
     const [ops, setOps] = useState(null);
     const [dialog, setDialog] = useState(null);
 
     const load = useCallback(() => {
-        api.orderService.getOperations(orderId).then(setOps).catch(() => setOps([]));
+        let stale = false;
+        api.orderService.getOperations(orderId)
+            .then(list => { if (!stale) setOps(list); })
+            .catch(() => { if (!stale) setOps(prev => prev || []); });
+        return () => { stale = true; };  // a newer load supersedes this one
     }, [orderId]);
-    useEffect(() => { load(); }, [load]);
+    useEffect(() => load(), [load, version]);
 
     const done = (msg) => {
         setDialog(null);
         notify?.(msg);
-        load();
-        onChanged?.();
+        // The page reloads the order, which bumps `version`; if that fails, reload the list here.
+        if (onChanged) Promise.resolve(onChanged()).catch(() => load());
+        else load();
     };
 
     if (!ops) return null;
@@ -244,6 +266,7 @@ export default function OrderChanges({ orderId, onChanged, notify }) {
                                 {KIND_LABEL[op.kind] || op.kind}
                                 {op.status === 'undone' && <span style={{ marginLeft: 6, fontSize: '0.62rem', color: '#f87171' }}>UNDONE</span>}
                             </div>
+                            {op.description && <div data-testid="op-description" style={{ fontSize: '0.72rem', color: '#cbd5e1', marginTop: '0.1rem' }}>{op.description}</div>}
                             <div style={{ fontSize: '0.68rem', color: '#64748b' }}>{fmtWhen(op.created_at)}{op.actor_name ? ` · ${op.actor_name}` : ''}</div>
                         </div>
                         {op.can_undo && (

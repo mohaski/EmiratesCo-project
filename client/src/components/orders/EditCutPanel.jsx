@@ -15,7 +15,7 @@ export default function EditCutPanel({ editCuts }) {
             <p style={{ fontSize: '0.68rem', color: '#94a3b8', margin: '0 0 0.625rem' }}>
                 Answer before choosing material for the new size — it decides what comes back.
             </p>
-            <CutQuestions lines={editCuts.lines} answers={editCuts.answers} onChange={editCuts.setAnswers} />
+            <CutQuestions lines={editCuts.lines} answers={editCuts.answers} onChange={editCuts.setAnswers} showDefaults={false} />
             {!editCuts.complete && (
                 <p style={{ fontSize: '0.66rem', color: '#f59e0b', fontWeight: 700, margin: '0.5rem 0 0' }}>
                     Answer every question above to continue.

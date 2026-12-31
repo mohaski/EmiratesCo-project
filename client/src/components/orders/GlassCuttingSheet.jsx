@@ -7,7 +7,7 @@
 // Inline styles only - QZ Tray prints the markup without the app's stylesheet.
 import { Fragment } from 'react';
 import GlassPanelDiagram from './GlassPanelDiagram';
-import { StageBadge, TickBox, PendingNotice } from './GlassSheetBits';
+import { StageBadge, TickBox, PendingNotice, WholeSheetNote } from './GlassSheetBits';
 import { SHEET_FONT, SHEET_LOOK } from '../../utils/glassSheetLook';
 import { SHEET, diagramBoxMm, r0, stepText, pieceGroups, leftoverText, pieceRanges, sourceLabel } from '../../utils/glassCutPlan';
 
@@ -98,6 +98,7 @@ function PanelCard({ p }) {
                 </div>
             )}
             {p.pendingNotice && <PendingNotice notice={p.pendingNotice} fontSize="7.8pt" />}
+            {p.whole && <WholeSheetNote physical={p.whole} w={p.W} h={p.H} fontSize="7.8pt" />}
         </>
     );
     const drawing = p.positioned
@@ -135,7 +136,8 @@ function PickList({ plan }) {
                         <td style={S.td}><b>{p.id}</b></td>
                         <td style={S.td}>{p.typeLabel}</td>
                         <td style={S.td}>{sourceLabel(p)}{p.dep ? <i> (after {p.dep.id})</i> : null}</td>
-                        <td style={{ ...S.td, ...num }}>{r0(p.W)} × {r0(p.H)}</td>
+                        {/* what to fetch: the whole sheet when the part is still on it */}
+                        <td style={{ ...S.td, ...num }}>{r0(p.whole?.width ?? p.W)} × {r0(p.whole?.height ?? p.H)}</td>
                         <td style={{ ...S.td, ...num }}>{p.cuts.length}</td>
                         <td style={{ ...S.td, ...num }}>{p.page}</td>
                         <td style={{ ...S.td, ...mid }}><TickBox size={10.6} /></td>
@@ -191,7 +193,7 @@ function Block({ b, plan }) {
     );
 }
 
-export default function GlassCuttingSheet({ plan, pages, orderNo, date, customerName, isUpdate, pageRef, scale = 1 }) {
+export default function GlassCuttingSheet({ plan, pages, orderNo, date, customerName, replacesEarlier, pageRef, scale = 1 }) {
     const total = pages.length;
     return (
         <div className="a4-sheet" style={{ display: 'flex', flexDirection: 'column', gap: '22px', alignItems: 'flex-start' }}>
@@ -212,7 +214,7 @@ export default function GlassCuttingSheet({ plan, pages, orderNo, date, customer
                                         <div style={{ fontWeight: 700, fontSize: '13pt', textTransform: 'uppercase', letterSpacing: '0.04em' }}>Glass cutting sheet</div>
                                         <div style={{ fontSize: '8pt' }}>
                                             Order No. {orderNo} &middot; {date} &middot; Prepared for: <b>{customerName}</b>
-                                            {isUpdate && <b> (updated order: replaces the sheet printed before)</b>}
+                                            {replacesEarlier && <b> (changed: replaces the sheet printed before)</b>}
                                         </div>
                                     </div>
                                     <div style={{ fontSize: '9pt', whiteSpace: 'nowrap' }}>Page <b>{i + 1}</b> of {total}</div>

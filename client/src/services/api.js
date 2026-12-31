@@ -95,8 +95,8 @@ export const OrderService = {
         return response.data;
     },
     /** Orders with an outstanding balance — feeds the Collect Payments page. */
-    // Ordered oldest-first on the server, so a low cap hid the NEWEST debts once there
-    // were more than it. Debts are a short list; 1000 covers it.
+    // Newest first, so a low cap would hide the OLDEST debts once there were more than it.
+    // Debts are a short list; 1000 covers it.
     getOutstandingOrders: async (skip = 0, limit = 1000) => {
         const response = await api.get(`/orders/with-balance?skip=${skip}&limit=${limit}`);
         return response.data;
@@ -224,23 +224,28 @@ export const OrderService = {
         const response = await api.put('/orders/cutting-queue/mark-done', { item_ids: itemIds });
         return response.data;
     },
-    /** Marks every still-pending item on one order as cut, and the order itself
-     * as completed, in one call. */
+    /** Marks every still-pending item on one order as cut. */
     markOrderCuttingDone: async (orderId) => {
         const response = await api.put(`/orders/${orderId}/mark-cutting-done`);
         return response.data;
     },
-    /** Order-queue batch report: marks every still-pending item across the given
-     * orders as cut, and each order as completed. Used by the cutting-queue
-     * multi-select page (whole orders, not individual items). */
+    /** Cutting-queue report: these orders' pending items are cut - or only `itemIds`, as an
+     * order can be half cut. */
     markOrdersCuttingDone: async (orderIds, itemIds = null) => {
-        // itemIds: the items the queue showed — anything added since stays pending.
         const response = await api.put('/orders/cutting-queue/mark-orders-done', { order_ids: orderIds, item_ids: itemIds });
         return response.data;
     },
-    /** Orders with at least one item still awaiting a cutting report, for the
-     * order-level cutting-queue page. */
-    // Oldest-first too — the cap must not hide the newest jobs.
+    /** Takes items of orders over a week old off the queue WITHOUT recording them as cut. */
+    clearOldCutting: async (itemIds) => {
+        const response = await api.put('/orders/cutting-queue/clear-old', { item_ids: itemIds });
+        return response.data;
+    },
+    /** { recent, old }: how many orders await a cutting report. */
+    getCuttingQueueCount: async () => {
+        const response = await api.get('/orders/cutting-queue/count');
+        return response.data;
+    },
+    /** Orders with at least one item still awaiting a cutting report, newest first. */
     getCuttingQueue: async (skip = 0, limit = 500) => {
         const response = await api.get(`/orders/cutting-queue?skip=${skip}&limit=${limit}`);
         return response.data;
@@ -776,21 +781,6 @@ export const WindowService = {
     provisionalOffcuts: async () => (await api.get('/windows/provisional-offcuts')).data,
 };
 
-export const FailoverService = {
-    /** This machine's identity, peer reachability, last sync timestamps, and history. */
-    getStatus: async () => {
-        const response = await api.get('/failover/status');
-        return response.data;
-    },
-    /** Dumps this machine's DB, pushes it to the configured peer, and has the
-     * peer restore it — the peer's current data is overwritten. No body: the
-     * peer URL/secret are server-side config only. */
-    pushToPeer: async () => {
-        const response = await api.post('/failover/push');
-        return response.data;
-    },
-};
-
 // Attach services to api instance for convenience
 api.orderService = OrderService;
 api.invoiceService = InvoiceService;
@@ -803,7 +793,6 @@ api.settingsService = SettingsService;
 api.toolService = ToolService;
 api.stockSessionService = StockSessionService;
 api.openContainerService = OpenContainerService;
-api.failoverService = FailoverService;
 api.windowService = WindowService;
 
 export default api;

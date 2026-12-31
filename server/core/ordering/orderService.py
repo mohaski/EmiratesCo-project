@@ -92,6 +92,7 @@ def _order_to_response(order: Order) -> model.OrderResponse:
 
     amount_paid = order.amountPayed or 0
     balance = order.balance or 0
+    pending = [i for i in order.orderItems if not i.cutting_completed]
 
     return model.OrderResponse(
         orderId=order.orderId,
@@ -115,6 +116,7 @@ def _order_to_response(order: Order) -> model.OrderResponse:
         total=order.total or 0,
         source_invoice_id=order.source_invoice_id,
         version=_order_version_of(order),
+        worksheetChangedAt=_worksheet_changed(_later_changes(db, [i.item_id for i in pending]), pending) if db and pending else None,
         items=[
             model.OrderItemResponse(
                 itemId=item.item_id,
@@ -1232,18 +1234,22 @@ def update_order(
     order_data: model.OrderEditRequest,
     db: Session,
     current_user,
+    require_answers: bool = False,
 ) -> model.OrderCreateResponse:
     """The edit endpoint: one edit is one operation (core/audit/opContext) and one transaction.
 
     The work itself is apply_order_edit, which never commits — so the undo tool can re-run an
     edit, with corrected cut answers, inside the same transaction as the undo it follows.
     The request is stored on the operation for exactly that reason.
+
+    require_answers (the HTTP endpoint): every cut this edit disturbs needs an answer from the
+    person editing - none is taken from its default. A screen that couldn't ask gets the 422.
     """
     require_role(["manager", "ceo", "admin"], current_user)
     try:
         with operation(db, OP_EDIT, actor=current_user, order_id=order_id,
                        request=order_data.model_dump(mode="json") if order_data is not None else None):
-            apply_order_edit(order_id, order_data, db, current_user)
+            apply_order_edit(order_id, order_data, db, current_user, require_answers=require_answers)
         db.commit()
     except HTTPException:
         db.rollback()
@@ -1263,6 +1269,7 @@ def apply_order_edit(
     db: Session,
     current_user,
     money_check: bool = True,
+    require_answers: bool = False,
 ) -> dict:
     """
     Edit an existing order in-place (no commit — see update_order):
@@ -1353,7 +1360,8 @@ def apply_order_edit(
         # Phase 4: refuse a confirmation built against a plan the chain has since moved
         # past, rather than applying a verdict that is no longer true.
         reversalPlan.assert_plan_fresh(db, reversal_plan, order_data.planToken)
-        cut_decisions = reversalPlan.validate_decisions(reversal_plan, order_data.cutConfirmations)
+        cut_decisions = reversalPlan.validate_decisions(reversal_plan, order_data.cutConfirmations,
+                                                        require_all=require_answers)
     except reversalPlan.PlanStaleError as e:
         raise HTTPException(status_code=409, detail={"message": str(e), "plan": e.fresh_plan})
     except ValueError as e:
@@ -1440,6 +1448,10 @@ def apply_order_edit(
         # Every item is repriced, so a tariff change still lands. Only changed ones move stock.
         calculated_subtotal = Decimal("0.00")
         new_items_snapshot = []
+        op = current_op()
+        if op is not None:
+            # Whose already-cut pieces each new item is re-cut from (OpContext.own_pieces_for).
+            op.continued_items = {(r.details or {}).get("_sourceItemId") for _, r in unmatched_requests} - {None}
 
         for cart_index, item_req, kept_item in reused_items:
             # An untouched item keeps the price it was SOLD at. It used to be repriced from
@@ -1498,6 +1510,8 @@ def apply_order_edit(
             )
             db.add(new_item)
             db.flush()
+            if op is not None and source_item_id is not None:
+                op.item_sources[new_item.item_id] = source_item_id
             deduct_stock_for_order_item(db, new_item)
             _tidy_offcut_selection(new_item)
 
@@ -1714,6 +1728,63 @@ def _correction_target(order_id: int, item_id: int, line_idx: int, event_idx: in
     return item, details, line_items, product, variant
 
 
+def _refuse_internal_fate(opts: dict) -> None:
+    """`reclaimed` is the undo tool's own fate (cutCorrection.FATE_RECLAIMED): it leaves the source
+    piece untouched, which is only right when an undo has just put that piece back. From a
+    request it would orphan the piece, so it is refused like any unknown choice."""
+    from core.inventory import cutCorrection as cc
+
+    if (opts.get("source_fate") or "") == cc.FATE_RECLAIMED:
+        raise HTTPException(status_code=422, detail=f"Unknown choice for the original source: {cc.FATE_RECLAIMED}")
+
+
+_FATE_WORDS = {
+    "available": "put back", "avoid": "put back, not for this order", "scrap": "scrapped",
+    "remeasure": "re-measured", "missing": "reported missing", "reclaimed": "taken back by an undo",
+}
+
+
+def _sizes_2d(remainders) -> str:
+    sizes = [f"{float(r.get('width') or 0):.0f}x{float(r.get('height') or 0):.0f}mm" for r in remainders or []]
+    return ", ".join(sizes) or "none"
+
+
+def correction_description(product, variant, opts: dict, result: dict, *, is_2d: bool,
+                           failed: int = 0, replace_source: bool = False) -> str:
+    """One line saying what a cut correction did - shown in the order's change history, where
+    several corrections on one order otherwise all read "Cutting correction"."""
+    name = " ".join(x for x in (getattr(product, "name", None), getattr(variant, "name", None)) if x) or "Item"
+    if opts.get("source_unused"):
+        fate = result.get("fate") or opts.get("source_fate") or "available"
+        what = f"source never used ({_FATE_WORDS.get(fate, fate)}), cut re-supplied"
+    elif failed:
+        what = f"{failed} missed cut{'' if failed == 1 else 's'} re-supplied"
+    elif replace_source:
+        what = "cut moved to another source"
+    elif is_2d:
+        what = f"leftover {_sizes_2d(result.get('before'))} → {_sizes_2d(result.get('after'))}"
+    else:
+        was = float((result.get("before") or {}).get("remainder_created") or 0)
+        now = float((result.get("after") or {}).get("remainder_created") or 0)
+        what = f"leftover {was:g} → {now:g}"
+    return f"{name}: {what}"
+
+
+def _record_correction_op(db, audit, description: str, **fields) -> None:
+    """Tie a correction's history row and its journaled operation together: the history row
+    carries the op id (the Activity Log's Undo button), the operation carries the history row
+    and a description (the order's change history)."""
+    op = current_op()
+    if op is None:
+        return
+    audit.after_snapshot = {**(audit.after_snapshot or {}), "op_id": op.op_id}
+    db.add(audit)
+    db.flush()
+    if op.row is not None:
+        op.row.edit_history_id = audit.id
+    record_summary(op, description=description, **fields)
+
+
 def _mirror_source_pref(details: dict, line_items: list, line_idxs) -> None:
     """A line a correction marked new-material-only (source_pref): mirror it onto the
     item-level copies the calculators rebuild their lines from (a glass cut piece, the half
@@ -1751,6 +1822,9 @@ def _apply_glass_correction(db, item, details, line_items, line_idx, event_idx, 
         )
         if result["fate"] == cc.FATE_AVOID:
             _mirror_source_pref(details, line_items, result["voided_lines"])
+        if result["fate"] == cc.FATE_AVAILABLE and result["all_chosen"]:
+            # "The cutter just used another piece", and the manager named it: it has been cut.
+            cc.mark_cut_made(result["replacement_events"])
     else:
         event = line_items[line_idx]["offcut_sources"][event_idx]
         group_id = event.get("group_id")
@@ -1773,6 +1847,8 @@ def _apply_glass_correction(db, item, details, line_items, line_idx, event_idx, 
         for origin_idx, rep_events in result["replacement_events_by_line"].items():
             target_idx = origin_idx if isinstance(origin_idx, int) and 0 <= origin_idx < len(line_items) else line_idx
             line_items[target_idx].setdefault("offcut_sources", []).extend(rep_events)
+        # Its leftovers were checked and/or a cut from it went wrong: this sheet has been cut.
+        cc.mark_cut_made([event, *sibling_events.values()])
 
     item.details = {**details, "lineItems": line_items}
     flag_modified(item, "details")
@@ -1821,6 +1897,7 @@ def correct_offcut_for_order_item(
     replacement is the never-used source itself, chosen on purpose.
     """
     expected_event = opts.pop("expected_event", None)
+    _refuse_internal_fate(opts)
     item, details, line_items, product, variant = _correction_target(
         order_id, item_id, line_idx, event_idx, db, current_user, expected_event=expected_event)
     failed_cut_refs = [{"line_idx": fc.line_idx, "cut_idx": fc.cut_idx} for fc in failed_cuts]
@@ -1842,6 +1919,9 @@ def correct_offcut_for_order_item(
             notes=notes,
         )
         db.add(audit)
+        _record_correction_op(db, audit, correction_description(
+            product, variant, opts, result, is_2d=True, failed=len(failed_cut_refs)),
+            item_id=item_id, line_idx=line_idx, event_idx=event_idx)
         db.commit()
         db.refresh(item)
 
@@ -1908,6 +1988,7 @@ def preview_offcut_correction(order_id: int, body, db: Session, current_user) ->
 
     opts = body.model_dump(include={"source_unused", "source_fate", "remeasure", "force_new_source", "use_original",
                                     "original_part", "assignments"})
+    _refuse_internal_fate(opts)
     try:
         item, details, line_items, product, variant = _correction_target(
             order_id, body.item_id, body.line_idx, body.event_idx, db, current_user)
@@ -1959,6 +2040,9 @@ def _apply_profile_correction(db, item, details, line_items, line_idx, event_idx
             details.pop("offcutSelection", None)  # the calculator's copy of the spent pick
         if result["fate"] == cc.FATE_AVOID:
             _mirror_source_pref(details, line_items, [line_idx])
+        if result["fate"] == cc.FATE_AVAILABLE and result["all_chosen"] and not opts.get("new_bar_leftover"):
+            # "The cutter just used another piece", and the manager named it: it has been cut.
+            cc.mark_cut_made([result["replacement_event"]])
     else:
         offcut_sources = line["offcut_sources"]
         result = correct_profile_offcut_event(
@@ -1967,6 +2051,11 @@ def _apply_profile_correction(db, item, details, line_items, line_idx, event_idx
         )
         if result["replacement_event"]:
             offcut_sources.append(result["replacement_event"])
+        if not replace_source:
+            cc.mark_cut_made([offcut_sources[event_idx]])  # what this cut left was checked
+    if opts.get("new_bar_leftover") and result["replacement_event"]:
+        cc.apply_new_bar_leftover(db, product, variant, result["replacement_event"], opts["new_bar_leftover"],
+                                  item_id=item.item_id)
 
     item.details = {**details, "lineItems": line_items}
     flag_modified(item, "details")
@@ -1997,6 +2086,7 @@ def correct_profile_offcut_for_order_item(
     a new bar goes back to STOCK, not into the offcut pool).
     """
     expected_event = opts.pop("expected_event", None)
+    _refuse_internal_fate(opts)
     item, details, line_items, product, variant = _correction_target(
         order_id, item_id, line_idx, event_idx, db, current_user, expected_event=expected_event)
 
@@ -2013,10 +2103,14 @@ def correct_profile_offcut_for_order_item(
                 "item_id": item_id, "line_idx": line_idx, "event_idx": event_idx, "event": result["after"],
                 "replacement_event": result["replacement_event"],
                 "source_unused": bool(opts.get("source_unused")), "source_fate": result.get("fate"),
+                "new_bar_leftover": opts.get("new_bar_leftover"),
             },
             notes=notes,
         )
         db.add(audit)
+        _record_correction_op(db, audit, correction_description(
+            product, variant, opts, result, is_2d=False, replace_source=bool(replace_source)),
+            item_id=item_id, line_idx=line_idx, event_idx=event_idx)
         db.commit()
         db.refresh(item)
 
@@ -2039,6 +2133,7 @@ def preview_profile_offcut_correction(order_id: int, body, db: Session, current_
 
     opts = body.model_dump(include={"source_unused", "source_fate", "remeasure", "force_new_source", "use_original",
                                     "original_part", "assignments"})
+    _refuse_internal_fate(opts)
     try:
         item, details, line_items, product, variant = _correction_target(
             order_id, body.item_id, body.line_idx, body.event_idx, db, current_user)
@@ -2068,46 +2163,120 @@ def preview_profile_offcut_correction(order_id: int, body, db: Session, current_
         db.rollback()  # dry run only — never persist
 
 
-@stock_operation(OP_CUTTING_REPORT, order_arg=None)
+CLEARED_UNCONFIRMED = "Taken off the cutting queue without confirming the cut"
+
+
+def _cut_queue_cutoff():
+    """Cuts waiting since before this are "old" on the cutting queue: past cancelling, and past
+    anybody remembering how they went."""
+    return nairobi_now() - CANCEL_WINDOW
+
+
+def _later_changes(db: Session, item_ids) -> dict:
+    """{item_id: (waiting, worksheet)} for these order items, as far as something after their
+    sale changed them - an edit, a correction, an undo, of this order or of one it shares a bar
+    with. `waiting`: when the item last went (back) on the cutting queue. `worksheet`: when what
+    its worksheet says last changed. None where that didn't happen."""
+    from entities.opJournal import OP_SALE, WINDOW_KINDS, JournalEntry, StockOperation
+
+    if not item_ids:
+        return {}
+    out: dict = {}
+    for row_pk, action, after, at in db.exec(
+            select(JournalEntry.row_pk, JournalEntry.action, JournalEntry.after, StockOperation.created_at)
+            .join(StockOperation, StockOperation.op_id == JournalEntry.op_id)
+            .where(JournalEntry.table_name == "orderitems", JournalEntry.action != "delete",
+                   JournalEntry.row_pk.in_([str(i) for i in item_ids]),
+                   StockOperation.kind.notin_((OP_SALE, *WINDOW_KINDS)))
+            .order_by(JournalEntry.id)).all():
+        waiting, worksheet = out.get(int(row_pk), (None, None))
+        if (after or {}).get("cutting_completed") is False:
+            waiting = at
+        if action == "insert" or "details" in (after or {}):
+            worksheet = at
+        out[int(row_pk)] = (waiting, worksheet)
+    return out
+
+
+def _waiting_orders(db: Session) -> list:
+    """(waiting since, order id, old) of every order on the cutting queue, newest first. An order
+    waits since it was placed, or since an edit gave it something new to cut: a re-cut order is
+    today's work however old the order is."""
+    rows = db.exec(select(Order.orderId, Order.created_at, OrderItem.item_id).where(*_awaiting_cut())).all()
+    changes = _later_changes(db, [item_id for _, _, item_id in rows])
+    since: dict = {}
+    for order_id, created_at, item_id in rows:
+        moments = [t for t in (since.get(order_id), created_at, changes.get(item_id, (None,))[0]) if t]
+        since[order_id] = max(moments) if moments else None
+    cutoff = _cut_queue_cutoff()
+    out = [(at, order_id, bool(at and at < cutoff)) for order_id, at in since.items()]
+    return sorted(out, key=lambda r: (r[0] or datetime.min, r[1]), reverse=True)
+
+
+def _close_cutting_items(db: Session, items: list, current_user, *, confirmed: bool = True) -> list:
+    """Take these items off the cutting queue (no commit). One operation per order, so each
+    order's own history says who reported it and when.
+
+    confirmed: somebody says the cuts were made. Without it nobody can say any more: the items
+    leave the queue with cutting_completed_at still empty, which a later edit or cancel reads as
+    "unknown" and asks about (reversalPlan.default_physical_state) - never as a reported cut."""
+    by_order: dict = {}
+    for item in items:
+        by_order.setdefault(item.order_id, []).append(item)
+    now = nairobi_now()
+    closed = []
+    for order_id, group in by_order.items():
+        with operation(db, OP_CUTTING_REPORT, actor=current_user, order_id=order_id,
+                       notes=None if confirmed else CLEARED_UNCONFIRMED):
+            for item in group:
+                item.cutting_completed = True
+                item.cutting_completed_at = now if confirmed else None
+                db.add(item)
+                closed.append(item.item_id)
+            db.flush()  # journaled under this order's operation
+    return closed
+
+
+def _awaiting_cut() -> tuple:
+    """WHERE clauses (OrderItem joined to Order): items waiting for a cutting report. Not a
+    cancelled order's (that is not cut work any more), nor an open sale window's (nothing is
+    cut before it is paid for)."""
+    return (Order.orderId == OrderItem.order_id, OrderItem.cutting_completed == False,  # noqa: E712
+            Order.status != "cancelled", visible_orders())
+
+
 def mark_cutting_complete_batch(item_ids: list, db: Session, current_user) -> dict:
     """
-    Batch "report finished" action: floor staff don't report each finished cut
-    immediately — someone periodically reports a batch of already-finished
-    items at once. Flips cutting_completed=True/cutting_completed_at=now() for
-    every id in item_ids that's currently pending; silently skips ids that are
-    already done or don't exist — this reports what's done, it isn't a strict
-    per-id transaction.
+    Report these items as cut: cutting_completed=True/cutting_completed_at=now() for every id
+    that is currently pending; silently skips ids that are already done or don't exist - this
+    reports what's done, it isn't a strict per-id transaction.
     """
     require_role(["manager", "cashier", "ceo", "admin"], current_user)
-
-    # Items of a cancelled order are not cut work any more.
-    items = db.exec(
-        select(OrderItem).join(Order, Order.orderId == OrderItem.order_id)
-        .where(OrderItem.item_id.in_(item_ids), OrderItem.cutting_completed == False,  # noqa: E712
-               Order.status != "cancelled", visible_orders())
-    ).all()
-    now = nairobi_now()
-    updated = []
-    for item in items:
-        item.cutting_completed = True
-        item.cutting_completed_at = now
-        db.add(item)
-        updated.append(item.item_id)
-
+    items = db.exec(select(OrderItem).where(*_awaiting_cut(), OrderItem.item_id.in_(item_ids))).all()
+    updated = _close_cutting_items(db, items, current_user)
     db.commit()
     return {"updated": updated}
 
 
-@stock_operation(OP_CUTTING_REPORT, order_arg=None)
+def clear_old_cutting_items(item_ids: list, db: Session, current_user) -> dict:
+    """Empty the queue of old orders nobody can confirm any more, without claiming they were cut
+    (see _close_cutting_items). The items of an order that is newer, or was re-cut since, are
+    skipped: those can still be checked with the cutter."""
+    require_role(["manager", "admin"], current_user)
+    old = {order_id for _, order_id, is_old in _waiting_orders(db) if is_old}
+    items = db.exec(select(OrderItem).where(
+        *_awaiting_cut(), OrderItem.item_id.in_(item_ids), OrderItem.order_id.in_(old))).all()
+    cleared = _close_cutting_items(db, items, current_user, confirmed=False)
+    db.commit()
+    return {"updated": cleared}
+
+
 def mark_cutting_complete_for_orders_batch(order_ids: list, db: Session, current_user, item_ids: list | None = None) -> dict:
     """
-    Order-queue batch action: the queue is checked off a whole order at a time,
-    not one item at a time — floor staff confirm an entire order's cutting is
-    done, so every still-pending item across the given orders is flipped
-    cutting_completed=True/cutting_completed_at=now() (offcuts sourced from them
-    stop carrying a pending_source_notice — see glassOffcutService._apply_candidate,
-    which keys off OrderItem.cutting_completed directly). Silently skips order ids
-    that don't exist.
+    Cutting-queue action: report the still-pending items of these orders as cut - all of them,
+    or only `item_ids` (an order can be half cut). Offcuts sourced from them stop carrying a
+    pending_source_notice (glassOffcutService._apply_candidate keys off
+    OrderItem.cutting_completed directly). Silently skips order ids that don't exist.
 
     Deliberately does NOT touch Order.status. It used to also set status="completed",
     which conflated two different facts — "the metal has been cut" and "this sale is
@@ -2124,20 +2293,11 @@ def mark_cutting_complete_for_orders_batch(order_ids: list, db: Session, current
     # flagging its items "cut" would mislead any later reversal.
     orders = db.exec(select(Order).where(Order.orderId.in_(order_ids), Order.status != "cancelled", visible_orders())).all()
     shown = set(item_ids) if item_ids is not None else None
-    now = nairobi_now()
-    updated_items = []
-    updated_orders = []  # orders processed — their workflow status is left untouched
-    for order in orders:
-        for item in order.orderItems:
-            if not item.cutting_completed and (shown is None or item.item_id in shown):
-                item.cutting_completed = True
-                item.cutting_completed_at = now
-                db.add(item)
-                updated_items.append(item.item_id)
-        updated_orders.append(order.orderId)
-
+    items = [i for o in orders for i in o.orderItems
+             if not i.cutting_completed and (shown is None or i.item_id in shown)]
+    updated_items = _close_cutting_items(db, items, current_user)
     db.commit()
-    return {"updated_orders": updated_orders, "updated_items": updated_items}
+    return {"updated_orders": [o.orderId for o in orders], "updated_items": updated_items}
 
 
 def mark_cutting_complete_for_order(order_id: int, db: Session, current_user) -> dict:
@@ -2150,39 +2310,52 @@ def mark_cutting_complete_for_order(order_id: int, db: Session, current_user) ->
 
 def get_pending_cutting_orders(db: Session, current_user, skip: int = 0, limit: int = 100) -> list:
     """
-    Orders with at least one item still awaiting a cutting report — the queue is
-    checked off a whole order at a time (see mark_cutting_complete_for_orders_batch),
-    so each row here is one order carrying every one of its still-pending items
-    (id/product name/lineItems needed to render CuttingInstructions), not one row
-    per item.
+    Orders with at least one item still awaiting a cutting report, newest first (_waiting_orders):
+    today's cuts are the ones being reported, and `limit` must never hide them behind an old
+    backlog. Each row is one order with every one of its still-pending items (what
+    CuttingInstructions and the correction screens need), not one row per item. `old`: see
+    _cut_queue_cutoff.
     """
     require_role(["manager", "cashier", "ceo", "admin"], current_user)
+    from core.inventory.sourceNotice import live_details, preload_pieces
 
-    stmt = (
-        select(Order)
-        .join(OrderItem, OrderItem.order_id == Order.orderId)
-        # visible_orders(): an open sale window is not cut before it is paid for.
-        .where(OrderItem.cutting_completed == False, Order.status != "cancelled", visible_orders())  # noqa: E712
-        .distinct()
-        .order_by(Order.created_at.asc())
-        .offset(skip).limit(limit)
-    )
+    page = _waiting_orders(db)[skip:skip + limit]
     # Each order's items and their products in two queries, not one per order and per item.
-    orders = db.exec(stmt.options(selectinload(Order.orderItems).selectinload(OrderItem.product))).all()
-    from core.inventory.sourceNotice import live_details
-    results = []
-    for order in orders:
-        pending_items = [oi for oi in order.orderItems if not oi.cutting_completed]
-        results.append({
-            "orderId": order.orderId,
-            "orderNo": order.order_no,
-            "customerName": order.customer_name,
-            "items": [
-                {"itemId": oi.item_id, "productName": oi.product.name, "details": live_details(db, oi.details, order, oi.item_id)}
-                for oi in pending_items
-            ],
-        })
-    return results
+    orders = {o.orderId: o for o in db.exec(
+        select(Order).where(Order.orderId.in_([order_id for _, order_id, _ in page]))
+        .options(selectinload(Order.orderItems).selectinload(OrderItem.product))).all()}
+    pending = {order_id: sorted((oi for oi in o.orderItems if not oi.cutting_completed),
+                                key=lambda oi: (oi.position, oi.item_id)) for order_id, o in orders.items()}
+    changes = _later_changes(db, [oi.item_id for items in pending.values() for oi in items])
+    held = preload_pieces(db, [oi.details for items in pending.values() for oi in items])  # noqa: F841
+    return [{
+        "orderId": order_id,
+        "orderNo": orders[order_id].order_no,
+        "customerName": orders[order_id].customer_name,
+        "createdAt": orders[order_id].created_at.isoformat() if orders[order_id].created_at else None,
+        "waitingSince": since.isoformat() if since else None,
+        "old": old,
+        "worksheetChangedAt": _worksheet_changed(changes, pending[order_id]),
+        "items": [
+            {"itemId": oi.item_id, "productId": oi.product_id, "variantId": oi.variant_id,
+             "productName": oi.product.name, "details": live_details(db, oi.details, orders[order_id], oi.item_id)}
+            for oi in pending[order_id]
+        ],
+    } for since, order_id, old in page if order_id in orders]
+
+
+def _worksheet_changed(changes: dict, items) -> Optional[str]:
+    """When a worksheet printed at the sale went out of date for the cuts still to be made."""
+    at = max((changes[i.item_id][1] for i in items if i.item_id in changes and changes[i.item_id][1]), default=None)
+    return at.isoformat() if at else None
+
+
+def count_pending_cutting_orders(db: Session, current_user) -> dict:
+    """How many orders wait for a cutting report: `recent` ones, and `old` ones (see above)."""
+    require_role(["manager", "cashier", "ceo", "admin"], current_user)
+    waiting = _waiting_orders(db)
+    old = sum(1 for _, _, is_old in waiting if is_old)
+    return {"recent": len(waiting) - old, "old": old}
 
 
 ORDER_ENTITY_TYPES = {"order", "order_undo", "offcut_correction", "profile_offcut_correction",
@@ -2254,12 +2427,13 @@ def get_audit_history(
 
 
 def get_orders_with_balance(db: Session, skip: int = 0, limit: int = 200) -> list[model.OrderResponse]:
-    """Orders with money still owed — feeds the Cashier's Collect Payments page."""
+    """Orders with money still owed, newest first — feeds the Collect Debt lists
+    (the cashier's page and the Debt Management tab)."""
     try:
         statement = (
             select(Order)
             .where(Order.balance > 0.01, Order.status != "cancelled", visible_orders())
-            .order_by(Order.created_at.asc())
+            .order_by(Order.created_at.desc(), Order.orderId.desc())
             .offset(skip)
             .limit(limit)
         )
@@ -2399,6 +2573,9 @@ def update_order_status(
     """
     Update the workflow status of an existing order (pending → confirmed → ready → completed).
     Cancelling an order is a separate, PIN-protected action — see cancel_order_with_pin.
+    A cancelled order stays cancelled: its stock went back and its payments were refunded, so
+    setting it live again here would sell goods nobody deducted, and a second cancel would
+    return them twice. Bringing one back is the undo tool's job (core/audit/undo.py).
     """
     try:
         require_role(["manager", "cashier", "ceo", "admin"], current_user)
@@ -2411,7 +2588,18 @@ def update_order_status(
 
         if new_status in HIDDEN_STATUSES:
             raise HTTPException(status_code=400, detail=f"An order cannot be set to '{new_status}'.")
-        order = get_visible_order_or_404(db, order_id)
+        # Locked, like the cancel and the edit: read without it, a status sent while a cancel is
+        # still saving would be written over "cancelled".
+        order = db.exec(select(Order).where(Order.orderId == order_id).with_for_update()
+                        .execution_options(populate_existing=True)).first()
+        if order is None or order.status in HIDDEN_STATUSES:
+            raise HTTPException(status_code=404, detail="Order not found")
+        if order.status == "cancelled":
+            raise HTTPException(
+                status_code=400,
+                detail=(f"{order_label(db, order_id).capitalize()} was cancelled and its stock returned, so its "
+                        "status can't be changed. Undo the cancellation, or make a new sale."),
+            )
 
         old_status = order.status
         order.status = new_status
@@ -2436,6 +2624,7 @@ def update_order_status(
             message=f"{order_label(db, order_id).capitalize()} status updated to {new_status}."
         )
     except HTTPException:
+        db.rollback()
         raise
     except Exception as e:
         db.rollback()

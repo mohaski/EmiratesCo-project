@@ -1,3 +1,5 @@
+import { shopDay } from './dates.js';
+
 // Shared formatters/themes for rendering offcut_sources — used by both the
 // printed worksheet (ReceiptPage, always black-on-white for thermal print)
 // and the manager-facing order review screen (OrderSummaryPage, dark theme).
@@ -8,8 +10,8 @@
 // strong: primary dimension numbers (source size, cut size) — deliberately
 // distinct from `dim` (waste/stock annotations) so the two can't be confused
 // at a glance.
-export const RECEIPT_THEME = { border: '#000', dim: '#000', label: 'inherit', dimWeight: 700, strong: '#000' };
-export const REVIEW_THEME = { border: 'rgba(255,255,255,0.12)', dim: '#94a3b8', label: '#64748b', dimWeight: 400, strong: '#e2e8f0' };
+export const RECEIPT_THEME = { border: '#000', dim: '#000', label: 'inherit', dimWeight: 700, strong: '#000', warn: '#000' };
+export const REVIEW_THEME = { border: 'rgba(255,255,255,0.12)', dim: '#94a3b8', label: '#64748b', dimWeight: 400, strong: '#e2e8f0', warn: '#fbbf24' };
 
 export const fmtLen = (n) => {
     const num = parseFloat(n);
@@ -21,6 +23,50 @@ export const fmtMm = (n) => {
     const num = parseFloat(n);
     if (isNaN(num)) return '0mm';
     return `${Math.round(num)}mm`;
+};
+
+// What a physical piece is called, on worksheets and screens alike: its own number, which it
+// keeps for life. The stock row's number (offcut_id) is no name for a piece - every piece of
+// one size shares it, and it is used again for other pieces - so it only stands in for cuts
+// recorded before pieces were numbered.
+export const pieceName = (pieceId, offcutId) => (pieceId ? `Piece #${pieceId}` : `Offcut #${offcutId}`);
+export const sourceName = (src) => pieceName(src.source_piece_id, src.offcut_id);
+
+const mm = (w, h) => { const c = canonicalWH(Number(w), Number(h)); return `${Math.round(c.wide)}×${Math.round(c.narrow)}`; };
+
+/** The uncut sheet a glass cut's part is still a part of (`physical` of its source). */
+export const wholeSheetName = (ph) => (ph.kind === 'new_sheet' ? 'new sheet' : pieceName(ph.piece_id));
+
+/** What the cutter does with it before the cuts drawn below. */
+export const wholeSheetText = (ph, w, h) => {
+    const keep = (ph.keep || []).filter(k => k.status !== 'scrap').map(k => `${mm(k.width, k.height)} #${k.piece_id}`);
+    const waste = (ph.keep || []).filter(k => k.status === 'scrap').map(k => mm(k.width, k.height));
+    return [`Take ${ph.kind === 'new_sheet' ? 'a new sheet' : wholeSheetName(ph)}, ${mm(ph.width, ph.height)}. Cut the ${mm(w, h)} below off it first.`,
+        keep.length && `Keep ${keep.join(', ')}.`, waste.length && `Waste ${waste.join(', ')}.`].filter(Boolean).join(' ');
+};
+
+const eachSource = (items) => (items || []).flatMap(i => (i.details?.lineItems || []).flatMap(li => li.offcut_sources || []));
+
+/** Why a worksheet printed at the sale is out of date, for the cuts still to be made, in one
+ * sentence; null when it isn't. An edit or correction of this order changed its cuts, or another
+ * order that shares a bar or sheet with it was changed ("not cut") and the piece to fetch is
+ * another one now (server: sourceNotice.py, `physical.because_order_no`). */
+export const worksheetChange = (order) => {
+    const own = order?.orderNo ?? order?.orderId;
+    const others = [...new Set(eachSource(order?.items).map(s => s.physical?.because_order_no))].filter(n => n && n !== own);
+    const reasons = [
+        order?.worksheetChangedAt && `the order was changed on ${shopDay(order.worksheetChangedAt)}`,
+        others.length > 0 && `order${others.length > 1 ? 's' : ''} #${others.join(', #')} ${others.length > 1 ? 'were' : 'was'} changed`,
+    ].filter(Boolean);
+    return reasons.length ? `Worksheet changed: ${reasons.join(', and ')}.` : null;
+};
+
+// The pieces in one stock row, the one used first in front: "Piece #41, #57 +3".
+export const pieceNames = (pieceIds, offcutId, max = 3) => {
+    const ids = pieceIds || [];
+    if (!ids.length) return pieceName(null, offcutId);
+    const more = ids.length > max ? ` +${ids.length - max}` : '';
+    return `Piece ${ids.slice(0, max).map(id => `#${id}`).join(', ')}${more}`;
 };
 
 // Canonicalizes a sheet/offcut's own two dimensions so the longer side is

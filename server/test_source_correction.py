@@ -357,22 +357,19 @@ def c_profile():
           (40, [(3.5, "available")]))
     w.close()
 
-    print("\n--- C6. Corrections stay outside Undo (unchanged): refused, nothing moves ---")
+    print("\n--- C6. A correction can be undone: exactly the state before it ---")
     w = World("bar")
     w.offcut(5.0)
     o, i = w.sale([M.line_cut_1d(4.0)])
+    before = (w.stock(), w.pool(), copy.deepcopy(w.item(o).details))
     w.correct_1d(o, i, source_unused=True, source_fate="avoid")
-    after = (w.stock(), w.pool(), copy.deepcopy(w.item(o).details))
+    check("the correction changed something", (w.stock(), w.pool(), w.item(o).details) != before, True)
     op = w.db.exec(select(StockOperation).where(StockOperation.order_id == o.orderId)
                    .order_by(StockOperation.created_at.desc())).first()
     check("the correction is journaled as its own operation", op.kind, "cut_correction")
-    try:
-        undo_engine.undo_operation(w.db, op.op_id, actor=w.fu, reason="test")
-        check("undo refused", False, True)
-    except undo_engine.UndoRefused:
-        w.db.rollback()
-        check("undo refused", True, True)
-    check("nothing moved", (w.stock(), w.pool(), w.item(o).details), after)
+    undo_engine.undo_operation(w.db, op.op_id, actor=w.fu, reason="test")
+    w.db.commit()
+    check("undo restores stock, pool and the cut records", (w.stock(), w.pool(), w.item(o).details), before)
     w.ok("C6")
     w.close()
 
@@ -466,7 +463,7 @@ def d_glass():
     by_size = {(p["width"], p["height"]): p for p in pieces}
     pick = lambda size, src: {"line_idx": by_size[size]["line_idx"], "cut_idx": by_size[size]["cut_idx"], "source": src}
     ok, detail = refused(lambda: w.correct_2d(o, i, owner, 0, source_unused=True, assignments=[
-        pick((600.0, 600.0), str(small)), pick((400.0, 400.0), "new")]), "Offcut #")
+        pick((600.0, 600.0), str(small)), pick((400.0, 400.0), "new")]), "Piece #")
     w.db.rollback()
     check("a piece given an offcut too small for it is refused", ok, True)
     w.correct_2d(o, i, owner, 0, source_unused=True, assignments=[

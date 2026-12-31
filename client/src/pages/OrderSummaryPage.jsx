@@ -9,14 +9,13 @@ import { useToast } from '../context/ToastContext';
 import api from '../services/api';
 import { wsEvents } from '../utils/wsEvents';
 import useCancelOrderFlow from '../hooks/useCancelOrderFlow';
-import CorrectOffcutModal from '../components/orders/CorrectOffcutModal';
-import CorrectProfileOffcutModal from '../components/orders/CorrectProfileOffcutModal';
-import CuttingInstructions from '../components/orders/CuttingInstructions';
-import { REVIEW_THEME, groupJointGlassSources } from '../utils/cuttingInstructionFormat';
+import CutCorrection from '../components/orders/CutCorrection';
+import ItemCuts from '../components/orders/ItemCuts';
 import { BUCKET_ORDER, BUCKET_META, bucketOf } from '../utils/receiptCategories';
 import { getProfileColorHex, getContrastText, getCategoryAccent, tileGradient, hexToRgba } from '../utils/colors';
 import { extractErrorMessage } from '../utils/toast';
 import { parseServerDate } from '../utils/dates';
+import { worksheetChange } from '../utils/cuttingInstructionFormat';
 
 const STATUS_COLORS = {
     pending:   { bg: 'rgba(148,163,184,0.12)', border: 'rgba(148,163,184,0.25)', text: '#cbd5e1' },
@@ -45,17 +44,6 @@ const Row = ({ label, value, strong }) => (
 
 const DetailBadge = ({ color, children }) => (
     <span style={{ fontSize: '0.62rem', fontWeight: 600, padding: '1px 6px', background: `${color}15`, border: `1px solid ${color}30`, borderRadius: '4px', color, textTransform: 'uppercase' }}>{children}</span>
-);
-
-const CorrectButton = ({ onClick }) => (
-    <button
-        onClick={onClick}
-        style={{
-            flexShrink: 0, background: 'rgba(245,158,11,0.1)', border: '1px solid rgba(245,158,11,0.25)',
-            color: '#fbbf24', fontSize: '0.68rem', fontWeight: 700, padding: '2px 9px',
-            borderRadius: '100px', cursor: 'pointer', whiteSpace: 'nowrap',
-        }}
-    >Correct</button>
 );
 
 // Same department-toggle pattern as CheckoutPage's CategoryToggle — a department
@@ -161,52 +149,8 @@ const ItemRow = ({ item, canCorrectOffcuts, canMarkCuttingDone, onCorrect, onMar
             </div>
         )}
 
-        {/* 1D (bar/profile) cutting instructions — rendered per line, unaffected
-            by joint-packing (that's a 2D/glass-only feature — see
-            groupJointGlassSources). */}
-        {canCorrectOffcuts && lineItems.map((li, lineIdx) => {
-            const sources = (li.offcut_sources || []).filter(s => !('cuts' in s));
-            if (sources.length === 0) return null;
-            return (
-                <div key={lineIdx} style={{ marginLeft: '56px', marginTop: '0.375rem' }}>
-                    <CuttingInstructions
-                        sources={sources}
-                        theme={REVIEW_THEME}
-                        renderActions={(src) => {
-                            const eventIdx = (li.offcut_sources || []).indexOf(src);
-                            if (src.superseded) return null;
-                            return (
-                                <CorrectButton onClick={() => onCorrect({ kind: 'profile', itemId: item.itemId, productId: item.productId, variantId: item.variantId, lineIdx, eventIdx, event: src })} />
-                            );
-                        }}
-                    />
-                </div>
-            );
-        })}
-
-        {/* 2D (glass) cutting instructions — merged per physical sheet, so a
-            sheet joint-packed across several cut-lines shows once, with every
-            cut and the real remainder(s) together (see groupJointGlassSources),
-            instead of splitting back into per-line fragments where only the
-            "owning" line ever carries a correctable remainder. */}
-        {canCorrectOffcuts && groupJointGlassSources(lineItems).map((group, gi) => (
-            <div key={`glass-${gi}`} style={{ marginLeft: '56px', marginTop: '0.375rem' }}>
-                <CuttingInstructions
-                    sources={[group.mergedSrc]}
-                    theme={REVIEW_THEME}
-                    renderActions={(src) => {
-                        const correctable = (src.remainders_created || []).length > 0;
-                        if (!correctable) return null;
-                        return (
-                            <CorrectButton onClick={() => onCorrect({
-                                kind: 'glass', itemId: item.itemId, productId: item.productId, variantId: item.variantId,
-                                lineIdx: group.ownerLineIdx, eventIdx: group.ownerEventIdx, cutOrigins: group.cutOrigins, event: src,
-                            })} />
-                        );
-                    }}
-                />
-            </div>
-        ))}
+        {/* The cuts, as the worksheet prints them */}
+        {canCorrectOffcuts && <div style={{ marginLeft: '56px' }}><ItemCuts item={item} onCorrect={onCorrect} /></div>}
     </div>
     );
 };
@@ -225,7 +169,7 @@ export default function OrderSummaryPage() {
         onCancelled: () => navigate('/orders'),
     });
     const showToast = useToast();
-    const [correcting, setCorrecting] = useState(null); // {itemId, lineIdx, eventIdx, event}
+    const [correcting, setCorrecting] = useState(null); // an ItemCuts target
 
     const [windowWidth, setWindowWidth] = useState(() => window.innerWidth);
     useEffect(() => {
@@ -239,13 +183,17 @@ export default function OrderSummaryPage() {
     // A cancelled order's stock/offcuts were already restored — its cutting
     // records no longer describe anything live, so there's nothing to correct.
     const canCorrectOffcuts = ['manager', 'ceo', 'admin'].includes(user?.role) && order?.status !== 'cancelled';
-    const canMarkCuttingDone = ['cashier', 'admin'].includes(user?.role);
+    const canMarkCuttingDone = ['cashier', 'manager', 'admin'].includes(user?.role);
 
     const orderId = order?.orderId;
+    // Bumped on every reload of the order, so "Changes to this order" reloads with it: a
+    // correction, cancel or cutting report made here (or on another device) adds an operation.
+    const [changesVersion, setChangesVersion] = useState(0);
     const refreshOrder = useCallback(async () => {
         if (!orderId) return;
         const full = await api.orderService.getOrder(orderId);
         setOrder(prev => ({ ...full, id: full.orderId, customer: prev?.customer }));
+        setChangesVersion(v => v + 1);
     }, [orderId]);
 
     // Another device editing, cancelling or correcting this order: show its current records,
@@ -259,32 +207,12 @@ export default function OrderSummaryPage() {
         return () => { off(); clearTimeout(timer); };
     }, [refreshOrder]);
 
-    // The cutting event as this screen shows it. Events are addressed by position and a
-    // correction shifts positions, so the server refuses (409) if what is there now differs.
-    const withExpectedEvent = (payload) => {
-        const item = (order?.items || []).find(i => i.itemId === payload.item_id);
-        const event = item?.details?.lineItems?.[payload.line_idx]?.offcut_sources?.[payload.event_idx];
-        return event ? { ...payload, expected_event: event } : payload;
-    };
-
     // Saved first, refreshed second: a failed refresh must not read as a failed correction —
     // retrying would apply it twice.
     const afterCorrection = async () => {
         showToast('Offcut correction saved', 'success');
         try { await refreshOrder(); }
         catch { showToast('Saved — but the order could not be reloaded. Reload the page before correcting again.', 'warning'); }
-    };
-
-    // The modals build the full request (see correctionPayload in SourceCorrectionFields);
-    // the same payload drives their live preview.
-    const handleOffcutCorrected = async (payload) => {
-        await api.orderService.correctOffcutEvent(order.orderId, withExpectedEvent(payload));
-        await afterCorrection();
-    };
-
-    const handleProfileOffcutCorrected = async (payload) => {
-        await api.orderService.correctProfileOffcutEvent(order.orderId, withExpectedEvent(payload));
-        await afterCorrection();
     };
 
     const handleMarkItemDone = async (itemId) => {
@@ -382,6 +310,7 @@ export default function OrderSummaryPage() {
     // This page used to hide both buttons once anything was cut — a copy of a backend guard
     // that has since been removed, which left orders with cut material stuck.
     const anyItemPending = order.items?.some(i => i.cuttingCompleted === false) || false;
+    const changed = !isCancelled && worksheetChange(order);
     // A completed order is finished business: the backend refuses to edit it (update_order),
     // though it can still be cancelled inside the window, same as cancel_order_with_pin.
     const isCompleted = order.status === 'completed';
@@ -478,6 +407,12 @@ export default function OrderSummaryPage() {
                     borderRadius: '1.25rem', padding: '0.5rem clamp(1rem, 4vw, 1.5rem)',
                     minWidth: 0,
                 }}>
+                    {changed && (
+                        <div data-testid="worksheet-changed" style={{
+                            margin: '0.75rem 0 0', padding: '0.625rem 0.875rem', borderRadius: '0.875rem', lineHeight: 1.5,
+                            background: 'rgba(245,158,11,0.1)', border: '1px solid rgba(245,158,11,0.3)', color: '#fbbf24', fontSize: '0.8rem', fontWeight: 600,
+                        }}>{changed} If it was printed before that, print it again and throw the old one away.</div>
+                    )}
                     <h3 style={{ fontSize: '0.68rem', fontWeight: 700, color: '#475569', letterSpacing: '0.1em', textTransform: 'uppercase', margin: '1rem 0 0' }}>
                         Items ({items.length})
                     </h3>
@@ -548,7 +483,7 @@ export default function OrderSummaryPage() {
 
                     {canEditOrCancel && (
                         <Card title="Changes to this order">
-                            <OrderChanges orderId={order.orderId} onChanged={refreshOrder}
+                            <OrderChanges orderId={order.orderId} version={changesVersion} onChanged={refreshOrder}
                                 notify={m => showToast(m, 'success')} />
                         </Card>
                     )}
@@ -557,28 +492,8 @@ export default function OrderSummaryPage() {
 
             {cancelFlowModals}
 
-            {correcting && correcting.kind === 'glass' && (
-                <CorrectOffcutModal
-                    event={correcting.event}
-                    orderId={order.orderId}
-                    target={correcting}
-                    productId={correcting.productId}
-                    variantId={correcting.variantId}
-                    onClose={() => setCorrecting(null)}
-                    onConfirm={handleOffcutCorrected}
-                />
-            )}
-
-            {correcting && correcting.kind === 'profile' && (
-                <CorrectProfileOffcutModal
-                    event={correcting.event}
-                    orderId={order.orderId}
-                    target={correcting}
-                    productId={correcting.productId}
-                    variantId={correcting.variantId}
-                    onClose={() => setCorrecting(null)}
-                    onConfirm={handleProfileOffcutCorrected}
-                />
+            {correcting && (
+                <CutCorrection target={correcting} order={order} onClose={() => setCorrecting(null)} onSaved={afterCorrection} />
             )}
         </div>
     );

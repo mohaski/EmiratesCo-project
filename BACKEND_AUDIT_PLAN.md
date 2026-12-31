@@ -8,7 +8,7 @@ Audited 2026-10-06 against `master` (d6b2987). The server is about 23,600 lines 
 - locking on every money and stock write;
 - list-query cost, measured on the live data;
 - index coverage, live data consistency, timestamps, logging and config;
-- failover, WebSockets, deletions, quotations, open packs.
+- WebSockets, deletions, quotations, open packs.
 
 Every live-database check was read-only.
 
@@ -147,7 +147,6 @@ Every live-database check was read-only.
 ---
 
 ## Verified fine (no action)
-- **Failover:** peer routes refuse when no shared secret is set.
 - **Messages:** read status is limited to the recipient.
 - **Passwords and sign-in:** Argon2 hashing; the sign-in throttle prunes old entries.
 - **Open packs:** the sold count is locked during a sale.
