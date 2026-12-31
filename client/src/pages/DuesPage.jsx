@@ -26,8 +26,9 @@ export function DuesTab({ searchQuery = '', onCountChange }) {
     const [credits, setCredits] = useState([]);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState(null);
+    // Fewest days outstanding first = newest debt first.
     const [sortBy, setSortBy] = useState('daysOutstanding');
-    const [sortDir, setSortDir] = useState('desc');
+    const [sortDir, setSortDir] = useState('asc');
     const isMobile = useWindowWidth() < 768;
 
     const fetchCredits = useCallback(async ({ showLoading = false } = {}) => {
@@ -58,7 +59,7 @@ export function DuesTab({ searchQuery = '', onCountChange }) {
             setSortDir(d => d === 'desc' ? 'asc' : 'desc');
         } else {
             setSortBy(field);
-            setSortDir('desc');
+            setSortDir(field === 'daysOutstanding' ? 'asc' : 'desc');
         }
     }, [sortBy]);
 
@@ -73,6 +74,8 @@ export function DuesTab({ searchQuery = '', onCountChange }) {
         const sorted = [...filtered].sort((a, b) => {
             let cmp;
             if (sortBy === 'customerName') cmp = a.customerName.localeCompare(b.customerName);
+            // By the order's own time, not the whole-day count, so same-day debts stay in order.
+            else if (sortBy === 'daysOutstanding') cmp = new Date(b.createdAt) - new Date(a.createdAt);
             else cmp = (a[sortBy] ?? 0) - (b[sortBy] ?? 0);
             return sortDir === 'asc' ? cmp : -cmp;
         });

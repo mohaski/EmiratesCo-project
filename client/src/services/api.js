@@ -95,8 +95,8 @@ export const OrderService = {
         return response.data;
     },
     /** Orders with an outstanding balance — feeds the Collect Payments page. */
-    // Ordered oldest-first on the server, so a low cap hid the NEWEST debts once there
-    // were more than it. Debts are a short list; 1000 covers it.
+    // Newest first, so a low cap would hide the OLDEST debts once there were more than it.
+    // Debts are a short list; 1000 covers it.
     getOutstandingOrders: async (skip = 0, limit = 1000) => {
         const response = await api.get(`/orders/with-balance?skip=${skip}&limit=${limit}`);
         return response.data;

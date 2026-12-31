@@ -2427,12 +2427,13 @@ def get_audit_history(
 
 
 def get_orders_with_balance(db: Session, skip: int = 0, limit: int = 200) -> list[model.OrderResponse]:
-    """Orders with money still owed — feeds the Cashier's Collect Payments page."""
+    """Orders with money still owed, newest first — feeds the Collect Debt lists
+    (the cashier's page and the Debt Management tab)."""
     try:
         statement = (
             select(Order)
             .where(Order.balance > 0.01, Order.status != "cancelled", visible_orders())
-            .order_by(Order.created_at.asc())
+            .order_by(Order.created_at.desc(), Order.orderId.desc())
             .offset(skip)
             .limit(limit)
         )

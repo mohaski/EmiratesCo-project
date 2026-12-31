@@ -41,14 +41,14 @@ def check_credit_for_customer_by_customerId(customerId, db: Session = Depends(ge
 
 def get_all_outstanding_credits(db: Session = Depends(get_session)) -> list[model.OutstandingCreditItem]:
     """Aggregate every outstanding balance across all customers — feeds the
-    CEO/Manager dues follow-up page. Sorted by days-outstanding (oldest first),
-    since there's no due-date concept."""
+    CEO/Manager dues follow-up page. Newest order first; there's no due-date concept."""
     try:
         statement = (
             select(Credit, Customer, Order)
             .join(Customer, Credit.customerId == Customer.customerId)
             .join(Order, Credit.orderId == Order.orderId)
             .where(Credit.status != "Paid")
+            .order_by(Order.created_at.desc(), Order.orderId.desc())
         )
         rows = db.exec(statement).all()
         if not rows:
@@ -85,7 +85,6 @@ def get_all_outstanding_credits(db: Session = Depends(get_session)) -> list[mode
                 )
             )
 
-        items.sort(key=lambda i: i.daysOutstanding, reverse=True)
         return items
 
     except SQLAlchemyError as sae:

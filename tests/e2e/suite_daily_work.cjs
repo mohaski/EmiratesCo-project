@@ -75,8 +75,13 @@ const done = async p => { check('no page errors', p.errs.length === 0, p.errs.jo
     await p.getByRole('button', { name: /Dues Follow-Up/ }).click();
     const rows = async () => (await p.locator('tbody tr').allInnerTexts()).map(t => t.replace(/\s+/g, ' ').match(/#\d+ KSH [\d,.]+/)?.[0]);
     await equals('one line, KSH 550, on the right order', rows, [`#${owing.orderNo} KSH 550`]);
-    await sale(12, 0);
-    await equals('a new debt of 1,200 joins it', async () => (await rows()).map(r => r.split('KSH ')[1]).sort(), ['1,200', '550']);
+    const newer = await sale(12, 0);
+    await equals('a new debt of 1,200 joins it, on top', rows, [`#${newer.orderNo} KSH 1,200`, `#${owing.orderNo} KSH 550`]);
+    await p.getByRole('columnheader', { name: /Days Outstanding/ }).click();
+    await equals('clicking Days Outstanding turns it oldest first', rows, [`#${owing.orderNo} KSH 550`, `#${newer.orderNo} KSH 1,200`]);
+    await p.getByRole('button', { name: /Collect Debt/ }).first().click();
+    const top = async o => (await p.getByText(String(o.orderNo), { exact: true }).first().boundingBox()).y;
+    await equals('Collect Debt lists the newest debt first too', async () => (await top(newer)) < (await top(owing)), true);
     await done(p);
   }
 
