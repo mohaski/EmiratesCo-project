@@ -7,7 +7,9 @@ Fewer wrong cut answers (Dec 2026), and what must hold around them:
   D    "Not cut" is refused once a correction has recorded the cut as made, and only then;
   E    the edit endpoint needs an answer for every cut the edit disturbs;
   F    the worksheet names the recorded source while provisional offcuts are off;
-  G    the piece numbers worksheets print can be looked up.
+  G    the piece numbers worksheets print can be looked up;
+  H    "Not cut" against the order's own cutting report needs that report confirmed wrong, and a
+       line that only shares a sheet says where that sheet comes back.
 
 Runs against emiratesco_edit_test only (it truncates tables):
 
@@ -21,9 +23,10 @@ from sqlmodel import select, text
 
 import test_order_edit_matrix as M
 from core.audit import undo as undo_engine
+from config import nairobi_now
 from core.inventory import reversalPlan as rp
 from core.inventory.sourceNotice import live_details
-from core.ordering import orderService
+from core.ordering import operationsService, orderService
 from entities.offcutLedger import OffcutPiece
 from entities.opJournal import StockOperation
 from entities.orders import Order
@@ -407,7 +410,123 @@ def f_worksheet():
     w.close()
 
 
+# ── H. The order's own cutting report ────────────────────────────────────────────
+def h_own_report():
+    today = nairobi_now()
+    was_reported = f"was reported cut on {today.day} {today:%B}"
+
+    def wrong(item_id):
+        return {**NOT_CUT, "reportsWrong": [item_id]}
+
+    def report(w, o):
+        orderService.mark_cutting_complete_for_order(o.orderId, w.db, w.fu)
+        return w.item(o)
+
+    def queued(w, o):
+        return o.orderId in [q["orderId"] for q in orderService.get_pending_cutting_orders(w.db, w.fu)]
+
+    def last(w, kind):
+        w.db.expire_all()   # what follows is a request of its own
+        return w.db.exec(select(StockOperation).where(StockOperation.kind == kind).order_by(StockOperation.created_at.desc())).first()
+
+    print("\n--- H1. Reported cut, then edited with 'Not cut' ---")
+    w = World("bar")
+    o, _ = w.sale([M.line_cut_1d(4.0)])
+    i = report(w, o)
+    before = (w.stock(), w.pool())
+    for name, lines in (("edit", [M.line_cut_1d(3.0)]), ("cancel", None)):
+        act = (lambda a: w.edit(o, i, lines, a)) if lines else (lambda a: w.cancel(o, i, a))
+        check(f"{name}: refused, naming the day", refused(lambda: act(NOT_CUT), was_reported, "confirm that the report was wrong")[0], True)
+        w.db.rollback()
+        i = w.item(o)
+        check(f"{name}: nothing moved, still reported", ((w.stock(), w.pool()), i.cutting_completed), (before, True))
+    was = i.item_id
+    w.edit(o, i, [M.line_cut_1d(3.0)], wrong(was))
+    new = w.item(o)
+    check("confirmed wrong: the bar came back whole and is cut again",
+          (w.stock(), w.pool(), sources(new)[0]["source"]), (before[0], [(3.0, "available")], "full_bar"))
+    check("...and it waits on the cutting queue", (new.cutting_completed, queued(w, o)), (False, True))
+    op = last(w, "edit")
+    check("the record says the report was set aside", op.summary["cut_confirmations"][0]["reports_wrong"], [str(was)])
+    [line] = operationsService.correction_plan(op.op_id, w.db, w.fu)["lines"]
+    check("the correction screen gets the report and that answer",
+          (bool(line["reported_at"]), line["previous_answer"]["reportsWrong"]), (True, [str(was)]))
+    w.db.rollback()
+    undo_engine.undo_operation(w.db, op.op_id, actor=w.fu, reason="test")
+    w.db.commit()
+    check("undoing the edit puts the report back", (w.item(o).cutting_completed, (w.stock(), w.pool())), (True, before))
+    w.ok("H1")
+    w.cancel(o, w.item(o), wrong(was))
+    check("the cancel takes it too: the whole bar is back", (w.stock(), w.pool()), (before[0] + 1, []))
+    w.ok("H1 cancelled")
+    w.close()
+
+    print("\n--- H2. Correcting the answers asks the same ---")
+    w = World("bar")
+    o, _ = w.sale([M.line_cut_1d(4.0)])
+    i = report(w, o)
+    ref = f"{i.item_id}:0"
+    w.edit(o, i, [M.line_cut_1d(3.0)], wrong(i.item_id))
+    op = last(w, "edit")
+    preview = operationsService.preview_correction(op.op_id, {ref: NOT_CUT}, w.db, w.fu)
+    check("'Not cut' again needs the confirmation", (preview["undoable"], was_reported in preview["reasons"][0]), (False, True))
+    w.db.rollback()
+    undo_engine.correct_operation(w.db, op.op_id, actor=w.fu, reason="test", cut_confirmations={ref: CUT})
+    w.db.commit()
+    check("'Already cut': the 3.0 comes out of its own 4.0", (sources(w.item(o))[0]["offcut_length"], w.pool()),
+          (4.0, [(1.0, "available"), (2.0, "available")]))
+    w.ok("H2")
+    w.close()
+
+    print("\n--- H3. Only the item that was reported is asked about ---")
+    w = World("bar")
+    o, i1 = w.sale([M.line_cut_1d(4.0)])
+    report(w, o)
+    i2 = M.add_item(w.db, w.db.get(Order, o.orderId), w.prod, w.var, [M.line_cut_1d(5.0)])
+    w.db.commit()
+    reqs = [M.req_from_item(w.db.get(OrderItem, i1.item_id)), M.req_from_item(i2, lines=[M.line_cut_1d(5.5)])]
+    check("the one never reported: no confirmation", len(edit_many(w, o, reqs, NOT_CUT)), 2)
+    check("the other's report still stands", w.db.get(OrderItem, i1.item_id).cutting_completed, True)
+    w.close()
+
+
+def h_shared_sheet():
+    def says(w, o):
+        plan = orderService.get_reversal_plan(o.orderId, w.db, w.fu)
+        w.db.rollback()
+        by_owner = {l["returns"]["not_cut"][0].startswith("nothing separate"): l for l in plan["lines"]}
+        return by_owner[True]["returns"]["not_cut"], by_owner[False]["returns"]["not_cut"]
+
+    print("\n--- H4. Order 373: 300x200 packed on the offcut a 500x600 was cut from ---")
+    w = World("glass")
+    w.offcut(w=837, h=535)
+    w.offcut(w=585, h=685)
+    o, i = w.sale([M.line_cut_2d(300, 200), M.line_cut_2d(500, 600, 2)])
+    sharer, owner = says(w, o)
+    check("the 300x200 says where its offcut comes back",
+          sharer, ["nothing separate. The 837x535mm offcut comes back whole, listed under the 2 x 500x600mm line"])
+    check("and it is listed there", "the 837x535mm offcut it came from, whole" in owner, True)
+    pool = w.pool()
+    w.cancel(o, i, NOT_CUT)
+    check("which is what happens", ([p for p in w.pool() if p not in pool], w.stock()),
+          ([((585, 685), "available"), ((837, 535), "available")], 40))
+    w.close()
+
+    print("\n--- H5. The same on a new sheet, and once another order used its leftover ---")
+    w = World("glass")
+    a, i = w.sale([M.line_cut_2d(300, 200), M.line_cut_2d(1000, 800)])
+    check("a new sheet", says(w, a)[0],
+          ["nothing separate. The whole sheet goes back to stock, listed under the 1 x 1000x800mm line"])
+    w.sale([M.line_cut_2d(700, 700)])
+    sharer, owner = says(w, a)
+    check("part of it used: only part comes back, listed with the other line",
+          (sharer, "whole" in owner[0]), (["nothing separate. Its glass is part of what comes back, listed under the 1 x 1000x800mm line"], False))
+    w.close()
+
+
 def main():
+    h_own_report()
+    h_shared_sheet()
     a_bars()
     b_glass()
     c_new_bar()

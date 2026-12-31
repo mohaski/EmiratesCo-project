@@ -388,7 +388,8 @@ class ReversalPlanLine(BaseModel):
     later_cuts: List[LaterCut] = []
     # What comes back for each answer, in pieces - e.g. {"not_cut": ["13.00 (6.00 + 7.00)"]}.
     returns: Dict[str, List[str]] = {}
-    reported_at: Optional[str] = None  # when this item's own cutting was reported
+    # When this item's own cutting was reported. "Not cut" then needs `reportsWrong` too.
+    reported_at: Optional[str] = None
     # Set when "not cut" can't be the answer: a correction already recorded the cut as made.
     not_cut_refused: Optional[str] = None
     # Correction screen only: what was answered for this line originally.

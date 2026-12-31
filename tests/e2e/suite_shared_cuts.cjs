@@ -1,5 +1,6 @@
 // Two orders on one bar or sheet, and the first one is changed: the other's cutting report is not
 // overruled by accident, its worksheet says what to fetch now, and both say "print it again".
+// The same for the order's own report, asked once for all the lines cut from one sheet.
 // Also: an old order that is re-cut is today's work on the Cutting Queue.
 // Test backend :8010 via Vite :5180, test DB, QA seed.
 const { execFileSync } = require('child_process');
@@ -26,7 +27,7 @@ const age = (orderId, days) => sql('UPDATE orders SET created_at = created_at - 
 
 let M, ME, BAR, bar, GLASS, glass;
 const barItem = feet => ({ productId: BAR.productId, variantId: bar, quantity: 1, unitPrice: 0, unitType: 'ft', details: { feet, color: 'White', variantId: bar, extras: { Length: '21ft' }, attributes: [{ label: 'Color', value: 'White' }], lineItems: [{ type: 'profile-cut', label: `Custom Cut (${feet}ft)`, qty: 1, meta: { length: feet, unit: 'ft' }, rate: 100 }] } });
-const glassItem = (l, w) => ({ productId: GLASS.productId, variantId: glass, quantity: 1, unitPrice: 0, unitType: 'sqft', details: { variantId: glass, attributes: [{ label: 'Thickness', value: '4mm' }], lineItems: [{ type: 'glass-cut', label: `Cut: ${l}x${w}mm`, qty: 1, meta: { l, w, u: 'mm', area: +(l / 304.8 * w / 304.8).toFixed(3) }, rate: 100 }] } });
+const glassItem = (...sizes) => ({ productId: GLASS.productId, variantId: glass, quantity: 1, unitPrice: 0, unitType: 'sqft', details: { variantId: glass, attributes: [{ label: 'Thickness', value: '4mm' }], lineItems: sizes.map(([l, w]) => ({ type: 'glass-cut', label: `Cut: ${l}x${w}mm`, qty: 1, meta: { l, w, u: 'mm', area: +(l / 304.8 * w / 304.8).toFixed(3) }, rate: 100 })) } });
 const get = async id => (await api(M, `/orders/${id}`)).data;
 const sale = async item => { const r = (await api(M, '/orders/', { method: 'POST', body: JSON.stringify({ servedBy: ME.userId, status: 'confirmed', amountPaid: 0, items: [item] }) })).data; return get(r.orderId); };
 const cutOf = o => o.items[0].details.lineItems[0].offcut_sources.slice(-1)[0];
@@ -98,7 +99,7 @@ async function printSheet(p) {
   await shot(p, '6-slip-bar');
 
   console.log('3. Glass: a part of a sheet nobody has cut');
-  const ga = await sale(glassItem(600, 1200)), gb = await sale(glassItem(800, 900));
+  const ga = await sale(glassItem([600, 1200])), gb = await sale(glassItem([800, 900]));
   check('the second is cut from the first one\'s leftover', cutOf(ga).remainders_created.some(r => r.piece_id === cutOf(gb).source_piece_id));
   await openOrder(p, gb); await printSheet(p);
   check('before any change: an ordinary worksheet', await p.getByTestId('whole-sheet').count() === 0 && await p.getByTestId('replaces-earlier').count() === 0);
@@ -120,7 +121,27 @@ async function printSheet(p) {
   await shot(p, '6-slip-glass');
   if (SHOTS) await page.screenshot({ path: `${SHOTS}/6-a4-glass.png` });
 
-  console.log('4. The Cutting Queue');
+  console.log('4. An order\'s own cutting report, for two lines cut from one sheet');
+  const own = await sale(glassItem([1700, 1100], [1700, 1200]));   // too big for any leftover: both on one new sheet
+  await api(M, `/orders/${own.orderId}/mark-cutting-done`, { method: 'PUT' });
+  await openOrder(p, own);
+  await p.getByRole('button', { name: /Cancel Order/ }).click(); await p.waitForTimeout(1500);
+  const small = modal.locator('[data-line-ref$=":0"]'), wrongReport = modal.getByTestId('own-report-wrong');
+  check('the two lines are on one sheet', /same sheet as/.test(await small.innerText()));
+  check('it says when it was reported, and asks nothing yet', (await modal.getByTestId('own-reported').innerText()).includes(today) && await wrongReport.count() === 0);
+  await small.locator('button[data-state=not_cut]').click(); await p.waitForTimeout(200);
+  check('"Not cut" against it has to be confirmed first', (await wrongReport.innerText()).includes(`against the report of ${today}`) && /2 to answer/i.test(await modal.innerText()) && await go.isDisabled(), (await wrongReport.innerText()).split('\n')[0]);
+  check('the line that shares the sheet says where it comes back', /Comes back: nothing separate\. The whole sheet goes back to stock, listed under the 1 x 1700x1200mm line/.test(await small.innerText()), (await small.innerText()).split('\n').slice(-1)[0]);
+  await shot(p, '6-own-report');
+  await modal.getByTestId('confirm-own-report-wrong').click(); await p.waitForTimeout(200);
+  check('confirmed once for both lines', await modal.getByTestId('own-report-set-aside').isVisible() && await go.isEnabled());
+  await shot(p, '6-own-report-confirmed');
+  await go.click(); await p.waitForTimeout(900);
+  await p.locator('input[type=password]').fill(PIN);
+  await p.locator('form').last().getByRole('button', { name: 'Cancel Order' }).click(); await p.waitForTimeout(2000);
+  check('cancelled', (await get(own.orderId)).status === 'cancelled');
+
+  console.log('5. The Cutting Queue');
   const old = await sale(barItem(2)); age(old.orderId, 12);
   const editPlan = (await api(M, `/orders/${old.orderId}/reversal-plan`)).data;
   const edit = await api(M, `/orders/${old.orderId}/edit`, { method: 'PUT', body: JSON.stringify({ servedBy: ME.userId, amountPaid: 0, items: [barItem(4)], cutConfirmations: { [editPlan.lines[0].line_ref]: { physicalState: 'not_cut', laterCuts: {} } } }) });

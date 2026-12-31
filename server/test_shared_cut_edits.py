@@ -309,7 +309,7 @@ def d_queue():
     w.db.commit()
     orderService.mark_cutting_complete_for_order(old.orderId, w.db, w.fu)
     check("reported: not on the queue", old.orderId in [q["orderId"] for q in orderService.get_pending_cutting_orders(w.db, w.fu)], False)
-    change(w, old, [M.line_cut_1d(1.5)], NOT_CUT)
+    change(w, old, [M.line_cut_1d(1.5)], NOT_CUT, wrong=[w.item(old).item_id])
     rows = orderService.get_pending_cutting_orders(w.db, w.fu)
     check("re-cut today: on top, and not old", [(r["orderId"], r["old"]) for r in rows],
           [(old.orderId, False), (fresh.orderId, False), (never.orderId, True)])

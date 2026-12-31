@@ -305,6 +305,24 @@ def _decision_piece_ids(db: Session, sources: list, is_2d: bool) -> List[int]:
     return sorted(set(ids))
 
 
+def _shared_sheet_return(db: Session, item: OrderItem, src: dict) -> str:
+    """What "not cut" does to the sheet a line only shares: the sheet is counted once, on the
+    line that owns it, so this says what happens to it and which line lists it."""
+    for line in (item.details or {}).get("lineItems") or []:
+        for owner in line.get("offcut_sources") or []:
+            if owner.get("group_id") != src.get("group_id") or owner.get("owns_consumption") is False:
+                continue
+            listed = f"listed under the {_cut_description(line)} line"
+            rev = resolver.resolve_source(db, owner, item_id=item.item_id, is_2d=True,
+                                          physical_state=PHYS_NOT_CUT)
+            if rev.is_legacy or not rev.reversible:
+                return f"Its glass is part of what comes back, {listed}"
+            if rev.kind == resolver.KIND_FULL_UNIT:
+                return f"The whole sheet goes back to stock, {listed}"
+            return f"The {rev.source_piece.width:.0f}x{rev.source_piece.height:.0f}mm offcut comes back whole, {listed}"
+    return "Its glass comes back with the rest of its sheet"
+
+
 def _later_cuts_and_returns(db: Session, item: OrderItem, line: dict, sources: list,
                             reversals: list, is_2d: bool) -> tuple:
     """Cuts later orders took from this line's leftovers, and - for each possible answer - the
@@ -359,12 +377,15 @@ def _later_cuts_and_returns(db: Session, item: OrderItem, line: dict, sources: l
                 back_not_cut.append(f"{used:.2f}")
     # A line whose pieces were packed onto a sheet another line of this item owns: its own
     # pieces come back if cut; if not, its glass is part of that sheet's answer.
+    shared: list = []
     for src in sources:
         if isinstance(src, dict) and src.get("owns_consumption") is False:
             cuts = ", ".join(f"{c.get('width', 0):.0f}x{c.get('height', 0):.0f}mm" for c in src.get("cuts") or [])
             back_cut.append(cuts or "the cut pieces")
             if not owned:
-                back_not_cut.append("rejoined with the rest of its sheet (see the line it shares the sheet with)")
+                shared.append(_shared_sheet_return(db, item, src))
+    if shared:
+        back_not_cut.append("nothing separate. " + ". ".join(dict.fromkeys(shared)))
     returns = {}
     if back_not_cut:
         returns[PHYS_NOT_CUT] = back_not_cut
@@ -721,8 +742,8 @@ def validate_decisions(plan: dict, submitted: Optional[dict], *, lenient: bool =
       - a line that requires an explicit answer did not get one
       - an answer names an unknown line, state or resolution
       - "not cut" is given for a cut a correction already recorded as made
-      - "not cut" is given for a later order's cut that was reported made, without saying that
-        report was wrong (`reportsWrong`: the later items' ids)
+      - "not cut" is given for a cut that was reported made - this order's own or a later
+        order's - without saying that report was wrong (`reportsWrong`: those items' ids)
       - any line is answered (or defaults to) UNKNOWN
 
     A line that does not require an explicit answer falls back to its prefilled default,
@@ -747,6 +768,7 @@ def validate_decisions(plan: dict, submitted: Optional[dict], *, lenient: bool =
     unresolved = []
     refused = []
     disputed = []
+    own_disputed = []
 
     for ref, line in known.items():
         # A line on an item the edit leaves untouched isn't moving, so it needs no decision
@@ -786,6 +808,16 @@ def validate_decisions(plan: dict, submitted: Optional[dict], *, lenient: bool =
                 continue
             state = PHYS_ALREADY_CUT  # a dry run: what the save will be told to say
 
+        # A cut on record as made, this order's own or a later order's: "not cut" is only taken
+        # when whoever is answering says the record is wrong.
+        wrong_reports = {str(i) for i in answer.get("reportsWrong") or []}
+        reported = set()
+        if state == PHYS_NOT_CUT and line.get("reported_at"):
+            reported.add(str(line["item_id"]))
+            if not lenient and str(line["item_id"]) not in wrong_reports:
+                own_disputed.append(f"{line['product_name'] or 'item'} ({line['cut_description']}) was reported cut on "
+                                    f"{_day(datetime.fromisoformat(line['reported_at']))}")
+
         if state == PHYS_ALREADY_CUT:
             resolution = resolution or line["default_resolution"]
             if resolution not in RESOLUTIONS:
@@ -798,7 +830,6 @@ def validate_decisions(plan: dict, submitted: Optional[dict], *, lenient: bool =
         # Later cuts from the same bar/sheet: each one answered cut / not cut.
         later_answers = {}
         given = answer.get("laterCuts") or answer.get("later_cuts") or {}
-        wrong_reports = {str(i) for i in answer.get("reportsWrong") or []}
         for lc in line.get("later_cuts") or []:
             key = str(lc["item_id"])
             lc_state = given.get(key) or given.get(lc["item_id"]) or (given.get("null") if lc["item_id"] is None else None)
@@ -813,8 +844,7 @@ def validate_decisions(plan: dict, submitted: Optional[dict], *, lenient: bool =
             if lc_state not in (PHYS_NOT_CUT, PHYS_ALREADY_CUT):
                 raise ValueError(f"Unknown cut status '{lc_state}' for {_lc_label(lc)}'s cut.")
             if lc_state == PHYS_NOT_CUT and not lenient:
-                # That cut is on record as made. "Not cut" is only taken when whoever is
-                # answering says the record is wrong - then it goes back on the cutting queue
+                # Confirmed wrong, that order goes back on the cutting queue
                 # (apply_later_cut_answers); one a correction measured has to be undone first.
                 if lc.get("not_cut_refused"):
                     refused.append(f"{_lc_label(lc)}'s {lc.get('cut')} cut")
@@ -830,11 +860,14 @@ def validate_decisions(plan: dict, submitted: Optional[dict], *, lenient: bool =
             "line_ref": ref,
             "answered_by": answered_by,
             "later_cuts": later_answers,
-            "reports_wrong": sorted(wrong_reports & {str(i) for i in later_answers}),
+            "reports_wrong": sorted(wrong_reports & (reported | {str(i) for i in later_answers})),
         }
 
     if refused:
         raise ValueError('"Not cut" can\'t be the answer for ' + "; ".join(refused) + f": {NOT_CUT_REFUSED}.")
+    if own_disputed:
+        raise ValueError("; ".join(dict.fromkeys(own_disputed + disputed)) + ". Answer \"Already cut\", or "
+                         "confirm that the report was wrong.")
     if disputed:
         raise ValueError("; ".join(dict.fromkeys(disputed)) + ". Answer \"Already cut\", or confirm that the "
                          "report was wrong: the order then goes back on the cutting queue.")
