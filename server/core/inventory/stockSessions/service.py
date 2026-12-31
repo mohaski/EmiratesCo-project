@@ -454,6 +454,13 @@ def _correct_offcut_line(
         item.offcut_quantity = new_quantity
         db.add(offcut)
 
+        # The ledger holds one record per physical piece: re-measure them, retire the surplus or
+        # add the difference, as the CEO's own offcut correction does (products/service.py).
+        # Left alone they keep the old size and count - pieces on the books that aren't on the rack.
+        from core.inventory import offcutLedger as ledger
+        ledger.resync_row_pieces(db, offcut, reason="stock-input offcut line corrected",
+                                 actor_id=current_user.userId)
+
         item.edited_by = UUID(current_user.userId)
         item.edited_at = datetime.now(timezone.utc)
         db.add(item)

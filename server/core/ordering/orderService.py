@@ -2572,6 +2572,9 @@ def update_order_status(
     """
     Update the workflow status of an existing order (pending → confirmed → ready → completed).
     Cancelling an order is a separate, PIN-protected action — see cancel_order_with_pin.
+    A cancelled order stays cancelled: its stock went back and its payments were refunded, so
+    setting it live again here would sell goods nobody deducted, and a second cancel would
+    return them twice. Bringing one back is the undo tool's job (core/audit/undo.py).
     """
     try:
         require_role(["manager", "cashier", "ceo", "admin"], current_user)
@@ -2584,7 +2587,18 @@ def update_order_status(
 
         if new_status in HIDDEN_STATUSES:
             raise HTTPException(status_code=400, detail=f"An order cannot be set to '{new_status}'.")
-        order = get_visible_order_or_404(db, order_id)
+        # Locked, like the cancel and the edit: read without it, a status sent while a cancel is
+        # still saving would be written over "cancelled".
+        order = db.exec(select(Order).where(Order.orderId == order_id).with_for_update()
+                        .execution_options(populate_existing=True)).first()
+        if order is None or order.status in HIDDEN_STATUSES:
+            raise HTTPException(status_code=404, detail="Order not found")
+        if order.status == "cancelled":
+            raise HTTPException(
+                status_code=400,
+                detail=(f"{order_label(db, order_id).capitalize()} was cancelled and its stock returned, so its "
+                        "status can't be changed. Undo the cancellation, or make a new sale."),
+            )
 
         old_status = order.status
         order.status = new_status
@@ -2609,6 +2623,7 @@ def update_order_status(
             message=f"{order_label(db, order_id).capitalize()} status updated to {new_status}."
         )
     except HTTPException:
+        db.rollback()
         raise
     except Exception as e:
         db.rollback()

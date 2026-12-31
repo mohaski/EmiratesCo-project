@@ -17,7 +17,7 @@ engine = create_engine(f"{base}/emiratesco_edit_test", echo=False)
 PW = "Test1234!"
 with Session(engine) as db:
     assert db.exec(text("select current_database()")).one()[0] == "emiratesco_edit_test"
-    db.exec(text("TRUNCATE open_containers, offcut_piece_events, offcut_pieces, offcuts, payments, credits, orderitems, edit_history, orders, invoices, variants, products, categories, customers, stock_operations, stock_journal, system_settings, attribute_values, attribute_classes, tool_loan_items, tool_loans, tools RESTART IDENTITY CASCADE"))
+    db.exec(text("TRUNCATE open_containers, offcut_piece_events, offcut_pieces, offcuts, payments, credits, orderitems, edit_history, orders, invoices, variants, products, categories, customers, stock_operations, stock_journal, system_settings, attribute_values, attribute_classes, tool_loan_items, tool_loans, tools, stock_input_sessions RESTART IDENTITY CASCADE"))
     db.exec(text("DELETE FROM users WHERE username LIKE 'qa_%'"))
     # Receipt numbers start 1000 above internal order ids, so any screen or message that
     # shows an orderId where people expect the order number is obvious (sale windows).
