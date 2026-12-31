@@ -11,11 +11,9 @@ import OpenStockModal from '../components/inventory/OpenStockModal';
 import { getCategoryAccent, hexToRgba, getProfileColorHex } from '../utils/colors';
 import { matchesSubCategory } from '../utils/subCategories';
 import { parseServerDate } from '../utils/dates';
-
-// How a variant is named on this page. A product with no distinguishing attributes has one
-// variant with an empty name — that used to label it "", and the restock step reads an empty
-// label as "nothing selected", so such products could never be restocked here.
-const variantLabel = (v) => v.name || Object.values(v.attributes || {}).join(' - ') || 'Standard';
+// How a variant is named on this page (never "", which reads as "nothing selected"), and
+// the one fixed order variants are listed in - see utils/variantOrder.
+import { variantLabel, orderedVariants } from '../utils/variantOrder';
 
 
 function useWindowWidth() {
@@ -140,7 +138,9 @@ export default function InventoryPage() {
                 // consumer of stockVariants (AddStockModal, getTotalStock) keeps working
                 // against plain numbers unchanged.
                 const alarmMap = {};
-                p.variants.forEach(v => {
+                // Built in the fixed variant order, so the CEO's per-variant breakdown lists
+                // them the same way every time.
+                orderedVariants(p).forEach(v => {
                     // A packaged (count-tracked) variant's `stock` is tracked in individual
                     // pieces server-side (see server/entities/variants.py) — display/restock
                     // here in the variant's own pack unit (e.g. boxes) instead, matching what
@@ -208,7 +208,10 @@ export default function InventoryPage() {
             return;
         }
         setSelectedProduct(product);
-        setSelectedVariant(Object.keys(product.stockVariants)[0]);
+        // Picked by hand: it used to start on whichever variant came first, and stock went
+        // onto the wrong colour/length when nobody changed it. A single variant has nothing
+        // to choose.
+        setSelectedVariant(product.variants?.length === 1 ? variantLabel(product.variants[0]) : '');
         setStockToAdd('');
         setRestockUnit('box');
         setAddStockModalOpen(true);

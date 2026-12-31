@@ -1,8 +1,12 @@
+import VariantPicker from './VariantPicker';
+import { variantLabel } from '../../utils/variantOrder';
+
 const AddStockModal = ({
     isOpen, onClose, product, selectedVariant, onVariantSelect, stockToAdd, onStockChange, onConfirm,
     canAddPcs, restockUnit = 'box', onUnitChange, packagedFactor = 1,
 }) => {
     if (!isOpen || !product) return null;
+    const canConfirm = !!selectedVariant && !!stockToAdd && parseInt(stockToAdd) > 0;
 
     const darkInput = {
         background: 'rgba(255,255,255,0.06)', border: '1px solid rgba(255,255,255,0.1)',
@@ -49,28 +53,17 @@ const AddStockModal = ({
                 </div>
 
                 <div className="modal-body-pad" style={{ padding: '1.5rem 2rem', flex: 1, overflowY: 'auto', minHeight: 0 }}>
-                    {/* Variant selector */}
+                    {/* Variant selector - nothing is chosen for you (a single variant excepted) */}
                     <div style={{ marginBottom: '1.5rem' }}>
-                        <label style={{ fontSize: '0.65rem', fontWeight: 700, color: '#475569', letterSpacing: '0.08em', textTransform: 'uppercase', display: 'block', marginBottom: '0.625rem' }}>
-                            Select Variant
+                        <label style={{ fontSize: '0.65rem', fontWeight: 700, color: selectedVariant ? '#475569' : '#fb923c', letterSpacing: '0.08em', textTransform: 'uppercase', display: 'block', marginBottom: '0.625rem' }}>
+                            Select Variant{selectedVariant ? '' : ' *'}
                         </label>
-                        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(90px, 1fr))', gap: '0.5rem' }}>
-                            {Object.keys(product.stockVariants).map(variant => (
-                                <button key={variant} onClick={() => onVariantSelect(variant)} style={{
-                                    padding: '0.625rem', borderRadius: '0.625rem', cursor: 'pointer', transition: 'all 0.15s', textAlign: 'center',
-                                    background: selectedVariant === variant ? 'linear-gradient(135deg, #3b82f6, #06b6d4)' : 'rgba(255,255,255,0.05)',
-                                    border: `1px solid ${selectedVariant === variant ? 'rgba(59,130,246,0.5)' : 'rgba(255,255,255,0.08)'}`,
-                                    color: selectedVariant === variant ? '#fff' : '#64748b',
-                                    transform: selectedVariant === variant ? 'scale(1.03)' : 'scale(1)',
-                                    boxShadow: selectedVariant === variant ? '0 4px 16px rgba(59,130,246,0.3)' : 'none',
-                                }}>
-                                    <div style={{ fontSize: '0.78rem', fontWeight: 700 }}>{variant}</div>
-                                    <div style={{ fontSize: '0.65rem', fontFamily: 'var(--font-mono)', opacity: 0.7, marginTop: '2px' }}>
-                                        {product.stockVariants[variant]}
-                                    </div>
-                                </button>
-                            ))}
-                        </div>
+                        <VariantPicker
+                            product={product}
+                            isSelected={v => variantLabel(v) === selectedVariant}
+                            onSelect={v => onVariantSelect(variantLabel(v))}
+                            detail={v => product.stockVariants[variantLabel(v)] ?? 0}
+                        />
                     </div>
 
                     {/* Qty input */}
@@ -106,15 +99,19 @@ const AddStockModal = ({
                                 display: 'flex', alignItems: 'center', justifyContent: 'center',
                             }}>+</button>
                         </div>
-                        {selectedVariant && (
+                        {selectedVariant ? (
                             <p style={{ textAlign: 'center', fontSize: '0.72rem', color: '#475569', marginTop: '0.5rem', fontFamily: 'var(--font-mono)' }}>
-                                New total: <span style={{ color: '#60a5fa', fontWeight: 700 }}>
+                                <span style={{ color: '#cbd5e1', fontWeight: 700 }}>{selectedVariant}</span> · New total: <span style={{ color: '#60a5fa', fontWeight: 700 }}>
                                     {restockUnit === 'pcs'
                                         // Current stock is displayed in the variant's own pack unit (boxes) —
                                         // convert to pieces to add the entered piece-count on the same footing.
                                         ? Math.round((product.stockVariants[selectedVariant] || 0) * packagedFactor) + (parseInt(stockToAdd) || 0)
                                         : (product.stockVariants[selectedVariant] || 0) + (parseInt(stockToAdd) || 0)}
                                 </span> {restockUnit === 'pcs' ? 'pcs' : ''}
+                            </p>
+                        ) : (
+                            <p role="alert" style={{ textAlign: 'center', fontSize: '0.75rem', color: '#fb923c', marginTop: '0.5rem', fontWeight: 600 }}>
+                                Pick the variant you are restocking above.
                             </p>
                         )}
                     </div>
@@ -129,12 +126,13 @@ const AddStockModal = ({
                     onMouseEnter={e => { e.currentTarget.style.background = 'rgba(255,255,255,0.05)'; }}
                     onMouseLeave={e => { e.currentTarget.style.background = 'transparent'; }}
                     >Cancel</button>
-                    <button onClick={onConfirm} disabled={!stockToAdd || parseInt(stockToAdd) <= 0} style={{
-                        flex: '1 1 160px', padding: '0.875rem', borderRadius: '0.875rem', border: 'none', cursor: 'pointer',
-                        background: !stockToAdd || parseInt(stockToAdd) <= 0 ? 'rgba(255,255,255,0.06)' : 'linear-gradient(135deg, #3b82f6, #06b6d4)',
-                        color: !stockToAdd || parseInt(stockToAdd) <= 0 ? '#334155' : '#fff',
+                    <button onClick={onConfirm} disabled={!canConfirm} style={{
+                        flex: '1 1 160px', padding: '0.875rem', borderRadius: '0.875rem', border: 'none',
+                        cursor: canConfirm ? 'pointer' : 'not-allowed',
+                        background: canConfirm ? 'linear-gradient(135deg, #3b82f6, #06b6d4)' : 'rgba(255,255,255,0.06)',
+                        color: canConfirm ? '#fff' : '#334155',
                         fontWeight: 800, fontSize: '0.875rem',
-                        boxShadow: !stockToAdd || parseInt(stockToAdd) <= 0 ? 'none' : '0 4px 16px rgba(59,130,246,0.3)',
+                        boxShadow: canConfirm ? '0 4px 16px rgba(59,130,246,0.3)' : 'none',
                         transition: 'all 0.2s',
                     }}>Confirm Restock ✓</button>
                 </div>
